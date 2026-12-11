@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class CaptchaResponse(BaseModel):
+    captcha_id: str = Field(..., description="一次性验证码标识")
+    image_data: str = Field(..., description="SVG Base64 图形验证码 Data URL")
+    expires_in: int = Field(..., description="有效期（秒）")
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=50, description="登录账号")
+    password: str = Field(..., min_length=1, max_length=128, description="登录密码")
+    captcha_id: str | None = Field(default=None, max_length=64, description="图形验证码 ID")
+    captcha_code: str | None = Field(default=None, max_length=16, description="图形验证码文本")
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=10, description="Refresh Token")
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str = Field(..., min_length=1, max_length=128, description="原密码")
+    new_password: str = Field(..., min_length=8, max_length=128, description="新密码（至少 8 位）")
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int = Field(..., description="Access Token 有效期（秒）")
+
+
+class CurrentUserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    real_name: str
+    email: str | None = None
+    phone: str | None = None
+    department_id: int | None = None
+    is_active: bool
+    is_superuser: bool
+    last_login_at: datetime | None = None
+    roles: list[str] = Field(default_factory=list, description="角色编码列表")
+    permissions: list[str] = Field(default_factory=list, description="权限编码列表")

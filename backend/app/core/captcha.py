@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import base64
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+
+from app.core.config import settings
+
+# 排除易混淆字符 0/O/1/I/l
+CAPTCHA_CHARSET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+MAX_STORE_SIZE = 5000
+
+
+@dataclass
+class _CaptchaEntry:
+    code: str
+    expires_at: float
+
+
+class CaptchaStore:
+    """线程安全的内存图形验证码管理器（支持 TTL 过期与一次性消费防重放）"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, _CaptchaEntry] = {}
+
+    def _cleanup_expired_locked(self, now: float) -> None:
+        expired_keys = [k for k, v in self._items.items() if v.expires_at <= now]
+        for k in expired_keys:
+            self._items.pop(k, None)
+        if len(self._items) > MAX_STORE_SIZE:
+            # 超出容量上限时淘汰最早过期项
+            oldest = sorted(self._items.items(), key=lambda kv: kv[1].expires_at)[
+                : len(self._items) - MAX_STORE_SIZE + 500
+            ]
+            for k, _ in oldest:
+                self._items.pop(k, None)
+
+    def _render_svg(self, code: str) -> str:
+        width, height = 132, 42
+        palette = ["#1d4ed8", "#0369a1", "#4338ca", "#0f766e", "#1e3a8a", "#6d28d9"]
+        line_colors = ["#93c5fd", "#a5b4fc", "#67e8f9", "#cbd5e1", "#c4b5fd"]
+
+        # 干扰贝塞尔曲线
+        lines_svg: list[str] = []
+        for _ in range(5):
+            x1 = secrets.randbelow(20)
+            y1 = 6 + secrets.randbelow(height - 12)
+            cx = 30 + secrets.randbelow(width - 60)
+            cy = 4 + secrets.randbelow(height - 8)
+            x2 = width - 20 + secrets.randbelow(20)
+            y2 = 6 + secrets.randbelow(height - 12)
+            color = secrets.choice(line_colors)
+            lines_svg.append(
+                f'<path d="M {x1} {y1} Q {cx} {cy} {x2} {y2}" '
+                f'stroke="{color}" stroke-width="1.3" fill="none" opacity="0.75" />'
+            )
+
+        # 随机噪点
+        dots_svg: list[str] = []
+        for _ in range(26):
+            cx = 4 + secrets.randbelow(width - 8)
+            cy = 4 + secrets.randbelow(height - 8)
+            r = 1 + (secrets.randbelow(10) / 10.0)
+            color = secrets.choice(line_colors)
+            dots_svg.append(f'<circle cx="{cx}" cy="{cy}" r="{r:.1f}" fill="{color}" opacity="0.65" />')
+
+        # 逐字符随机旋转与位移
+        chars_svg: list[str] = []
+        for idx, ch in enumerate(code):
+            x = 18 + idx * 27 + secrets.randbelow(5)
+            y = 28 + secrets.randbelow(5) - 2
+            angle = secrets.randbelow(33) - 16
+            font_size = 22 + secrets.randbelow(4)
+            color = secrets.choice(palette)
+            chars_svg.append(
+                f'<text x="{x}" y="{y}" fill="{color}" font-size="{font_size}" '
+                f'font-weight="700" font-family="Segoe UI, Arial, sans-serif" '
+                f'transform="rotate({angle} {x} {y})">{ch}</text>'
+            )
+
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}">'
+            '<defs><linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">'
+            '<stop offset="0%" stop-color="#f0f6ff"/>'
+            '<stop offset="100%" stop-color="#e6eefc"/>'
+            "</linearGradient></defs>"
+            f'<rect width="{width}" height="{height}" rx="6" fill="url(#bg)"/>'
+            f'{"".join(lines_svg)}'
+            f'{"".join(dots_svg)}'
+            f'{"".join(chars_svg)}'
+            "</svg>"
+        )
+        encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+        return f"data:image/svg+xml;base64,{encoded}"
+
+    def generate(self) -> tuple[str, str, int]:
+        code = "".join(secrets.choice(CAPTCHA_CHARSET) for _ in range(4))
+        captcha_id = secrets.token_urlsafe(18)
+        ttl = settings.CAPTCHA_EXPIRE_SECONDS
+        now = time.monotonic()
+
+        with self._lock:
+            self._cleanup_expired_locked(now)
+            self._items[captcha_id] = _CaptchaEntry(code=code, expires_at=now + ttl)
+
+        return captcha_id, self._render_svg(code), ttl
+
+    def verify(self, captcha_id: str | None, captcha_code: str | None) -> bool:
+        if not captcha_id or not captcha_code:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._cleanup_expired_locked(now)
+            # 无论校验成功与否，立即消费删除，防止暴力猜测与重放攻击
+            entry = self._items.pop(captcha_id.strip(), None)
+        if not entry or entry.expires_at <= now:
+            return False
+        return secrets.compare_digest(entry.code.upper(), captcha_code.strip().upper())
+
+    def peek_code_for_testing(self, captcha_id: str) -> str | None:
+        """仅供自动化测试读取验证码明文使用，不对外暴露"""
+        with self._lock:
+            entry = self._items.get(captcha_id)
+            return entry.code if entry else None
+
+
+captcha_store = CaptchaStore()
