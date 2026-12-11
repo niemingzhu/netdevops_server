@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.audit import ImportTask
@@ -20,13 +20,30 @@ class ImportTaskRepository:
     def get_by_task_no(self, task_no: str) -> ImportTask | None:
         return self.db.scalar(select(ImportTask).where(ImportTask.task_no == task_no))
 
-    def claim_for_processing(self, task_no: str, import_mode: str) -> int:
-        """原子状态抢占：仅当 status='previewed' 时置为 processing，杜绝并发重复确认"""
-        now = datetime.now(timezone.utc)
+    def claim_for_processing(
+        self, task_no: str, import_mode: str, now: datetime | None = None
+    ) -> int:
+        """
+        原子状态抢占：
+        UPDATE import_tasks SET status='processing'
+        WHERE task_no=:task_no AND status='previewed' AND (expires_at IS NULL OR expires_at > :now)
+        同时防并发重复执行与过期竞态窗口执行。
+        """
+        current_time = now or datetime.now(timezone.utc)
         stmt = (
             update(ImportTask)
-            .where(ImportTask.task_no == task_no, ImportTask.status == "previewed")
-            .values(status="processing", import_mode=import_mode, started_at=now, updated_at=now)
+            .where(
+                ImportTask.task_no == task_no,
+                ImportTask.status == "previewed",
+                or_(ImportTask.expires_at.is_(None), ImportTask.expires_at > current_time),
+            )
+            .values(
+                status="processing",
+                import_mode=import_mode,
+                started_at=current_time,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
         )
         result = self.db.execute(stmt)
         return int(result.rowcount or 0)

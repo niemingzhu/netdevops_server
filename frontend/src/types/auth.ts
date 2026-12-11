@@ -13,7 +13,6 @@ export interface LoginPayload {
 
 export interface TokenResponse {
   access_token: string;
-  refresh_token: string;
   token_type: string;
   expires_in: number;
 }
@@ -27,6 +26,7 @@ export interface CurrentUser {
   department_id: number | null;
   is_active: boolean;
   is_superuser: boolean;
+  must_change_password?: boolean;
   last_login_at: string | null;
   roles: string[];
   permissions: string[];

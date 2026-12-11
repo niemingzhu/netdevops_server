@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,7 +19,19 @@ class Settings(BaseSettings):
     APP_ENV: Literal["development", "testing", "production"] = "development"
     DEBUG: bool = False
     API_V1_PREFIX: str = "/api/v1"
-    CORS_ORIGINS: list[str] = Field(default_factory=lambda: ["*"])
+    CORS_ORIGINS: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"],
+        description="允许跨域访问的前端 Origin 白名单（生产环境禁止 * 且必须为 https://）",
+    )
+
+    # 可信反向代理 IP/CIDR 白名单（仅当直连对端命中该白名单时才解析 X-Forwarded-For）
+    TRUSTED_PROXIES: list[str] = Field(
+        default_factory=lambda: ["127.0.0.1/32", "::1/128"],
+        description="可信代理 IP 或 CIDR 网段列表，例如 ['127.0.0.1/32', '10.0.0.0/8']",
+    )
+
+    # 是否允许初始化脚本写入演示设备和演示凭据（生产环境强制禁止）
+    SEED_DEMO_DATA: bool = False
 
     # 数据库配置（严禁硬编码密码，必须从环境变量读取）
     DATABASE_URL: str = Field(..., description="SQLAlchemy 数据库连接串")
@@ -52,7 +64,7 @@ class Settings(BaseSettings):
             return self.COOKIE_SECURE
         return self.APP_ENV == "production"
 
-    # Redis 配置（生产多 Worker 环境用于共享图形验证码与登录频率限制；留空则使用单进程内存存储）
+    # Redis 配置（生产环境必填，用于多 Worker 共享图形验证码与登录频率限制）
     REDIS_URL: str | None = Field(default=None, description="Redis 连接串，如 redis://127.0.0.1:6379/0")
     CAPTCHA_REDIS_PREFIX: str = "netops:captcha:"
     RATE_LIMIT_REDIS_PREFIX: str = "netops:login_rl:"
@@ -90,6 +102,21 @@ class Settings(BaseSettings):
         if "CHANGE_ME" in value:
             raise ValueError(f"环境变量 {info.field_name} 不能使用示例占位符，请配置真实随机密钥")
         return value
+
+    @model_validator(mode="after")
+    def validate_production_constraints(self) -> Settings:
+        if self.APP_ENV == "production":
+            if not self.CORS_ORIGINS:
+                raise ValueError("生产环境必须显式配置 CORS_ORIGINS 白名单")
+            if any(origin.strip() == "*" for origin in self.CORS_ORIGINS):
+                raise ValueError("生产环境禁止在 CORS_ORIGINS 中使用通配符 '*'")
+            if any(not origin.strip().startswith("https://") for origin in self.CORS_ORIGINS):
+                raise ValueError("生产环境 CORS_ORIGINS 来源必须全部使用 HTTPS")
+            if not self.REDIS_URL or not self.REDIS_URL.strip():
+                raise ValueError("生产环境必须配置 REDIS_URL，禁止静默回退到单进程内存存储")
+            if self.SEED_DEMO_DATA:
+                raise ValueError("生产环境禁止开启 SEED_DEMO_DATA 演示数据开关")
+        return self
 
 
 @lru_cache

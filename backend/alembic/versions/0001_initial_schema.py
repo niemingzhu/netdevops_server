@@ -131,6 +131,9 @@ def upgrade() -> None:
         ),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("is_superuser", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column(
+            "must_change_password", sa.Boolean(), nullable=False, server_default=sa.text("false")
+        ),
         sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",

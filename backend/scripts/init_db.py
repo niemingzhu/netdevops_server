@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import sys
 from datetime import date
 from pathlib import Path
@@ -12,6 +13,7 @@ if str(BASE_DIR) not in sys.path:
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, settings
 from app.core.security import credential_cipher, hash_password
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
@@ -127,69 +129,17 @@ def init_dictionaries(db: Session) -> None:
             )
 
 
-def init_rbac_and_seed(db: Session) -> None:
-    dept = db.scalar(select(Department).where(Department.code == "NETOPS"))
-    if not dept:
-        dept = Department(code="NETOPS", name="网络运维部", leader="网络主管", sort_order=1)
-        db.add(dept)
-        db.flush()
-
-    site = db.scalar(select(Site).where(Site.code == "GZ-HQ-DC1"))
-    if not site:
-        site = Site(code="GZ-HQ-DC1", name="广州总部数据中心", region="华南区", address="广州市天河区")
-        db.add(site)
-        db.flush()
-
-    perm_map: dict[str, Permission] = {}
-    for code, name, p_type, route, method, path in DEFAULT_PERMISSIONS:
-        perm = db.scalar(select(Permission).where(Permission.code == code))
-        if not perm:
-            perm = Permission(
-                code=code, name=name, perm_type=p_type, route_path=route, api_method=method, api_path=path
-            )
-            db.add(perm)
-        perm_map[code] = perm
-    db.flush()
-
-    role_map: dict[str, Role] = {}
-    for code, cfg in DEFAULT_ROLES.items():
-        role = db.scalar(select(Role).where(Role.code == code))
-        if not role:
-            role = Role(code=code, name=cfg["name"], description=cfg["description"], is_builtin=True)
-            role.permissions = [perm_map[p] for p in cfg["perms"]]
-            db.add(role)
-        else:
-            existing_codes = {p.code for p in role.permissions}
-            for p_code in cfg["perms"]:
-                if p_code not in existing_codes:
-                    role.permissions.append(perm_map[p_code])
-        role_map[code] = role
-    db.flush()
-
-    admin = db.scalar(select(User).where(User.username == "admin"))
-    if not admin:
-        init_pwd = os.getenv("INIT_ADMIN_PASSWORD", "Admin@NetOps2026!")
-        admin = User(
-            username="admin",
-            password_hash=hash_password(init_pwd),
-            real_name="系统超级管理员",
-            email="admin@netops.local",
-            department_id=dept.id,
-            is_superuser=True,
-            is_active=True,
-        )
-        admin.roles = [role_map["super_admin"]]
-        db.add(admin)
-        db.flush()
-
-    cred = db.scalar(select(DeviceCredential).where(DeviceCredential.name == "默认演示SSH凭据"))
+def _seed_demo_data(db: Session, *, admin: User, dept: Department, site: Site) -> None:
+    """仅限非生产环境且显式开启 SEED_DEMO_DATA=true 时写入演示设备与随机加密演示凭据"""
+    cred = db.scalar(select(DeviceCredential).where(DeviceCredential.name == "开发演示SSH凭据"))
     if not cred:
+        # 演示凭据使用随机口令加密落库，代码中不留固定可用口令
         cred = DeviceCredential(
-            name="默认演示SSH凭据",
+            name="开发演示SSH凭据",
             auth_type="ssh_password",
-            username="netops",
-            password_encrypted=credential_cipher.encrypt("DemoPass#2026"),
-            enable_secret_encrypted=credential_cipher.encrypt("DemoEnable#2026"),
+            username="netops_demo",
+            password_encrypted=credential_cipher.encrypt(secrets.token_urlsafe(16)),
+            enable_secret_encrypted=credential_cipher.encrypt(secrets.token_urlsafe(16)),
             key_version="v1",
         )
         db.add(cred)
@@ -203,7 +153,9 @@ def init_rbac_and_seed(db: Session) -> None:
     ]
     for hostname, ip, vendor, model, d_type, d_role, platform, sn, online in sample_devices:
         exists = db.scalar(
-            select(NetworkDevice).where(NetworkDevice.hostname == hostname, NetworkDevice.is_deleted.is_(False))
+            select(NetworkDevice).where(
+                NetworkDevice.hostname == hostname, NetworkDevice.is_deleted.is_(False)
+            )
         )
         if not exists:
             dev = NetworkDevice(
@@ -242,11 +194,93 @@ def init_rbac_and_seed(db: Session) -> None:
                     changed_fields=["hostname", "management_ip", "vendor", "model"],
                     before_data=None,
                     after_data={"hostname": hostname, "management_ip": ip, "vendor": vendor, "model": model},
-                    change_reason="系统初始化数据导入",
+                    change_reason="开发环境演示数据初始化",
                     operator_id=admin.id,
                     operator_name=admin.real_name,
                 )
             )
+
+
+def init_rbac_and_seed(
+    db: Session,
+    *,
+    cfg: Settings | None = None,
+    init_admin_password: str | None = None,
+) -> None:
+    active_cfg = cfg or settings
+
+    dept = db.scalar(select(Department).where(Department.code == "NETOPS"))
+    if not dept:
+        dept = Department(code="NETOPS", name="网络运维部", leader="网络主管", sort_order=1)
+        db.add(dept)
+        db.flush()
+
+    site = db.scalar(select(Site).where(Site.code == "GZ-HQ-DC1"))
+    if not site:
+        site = Site(code="GZ-HQ-DC1", name="广州总部数据中心", region="华南区", address="广州市天河区")
+        db.add(site)
+        db.flush()
+
+    perm_map: dict[str, Permission] = {}
+    for code, name, p_type, route, method, path in DEFAULT_PERMISSIONS:
+        perm = db.scalar(select(Permission).where(Permission.code == code))
+        if not perm:
+            perm = Permission(
+                code=code, name=name, perm_type=p_type, route_path=route, api_method=method, api_path=path
+            )
+            db.add(perm)
+        perm_map[code] = perm
+    db.flush()
+
+    role_map: dict[str, Role] = {}
+    for code, role_cfg in DEFAULT_ROLES.items():
+        role = db.scalar(select(Role).where(Role.code == code))
+        if not role:
+            role = Role(
+                code=code,
+                name=role_cfg["name"],
+                description=role_cfg["description"],
+                is_builtin=True,
+            )
+            role.permissions = [perm_map[p] for p in role_cfg["perms"]]
+            db.add(role)
+        else:
+            existing_codes = {p.code for p in role.permissions}
+            for p_code in role_cfg["perms"]:
+                if p_code not in existing_codes:
+                    role.permissions.append(perm_map[p_code])
+        role_map[code] = role
+    db.flush()
+
+    # 仅在 admin 不存在时创建，绝不在重复执行时重置已有管理员密码
+    admin = db.scalar(select(User).where(User.username == "admin"))
+    if not admin:
+        resolved_pwd = (
+            init_admin_password
+            if init_admin_password is not None
+            else os.getenv("INIT_ADMIN_PASSWORD")
+        )
+        if not resolved_pwd or len(resolved_pwd.strip()) < 8 or "CHANGE_ME" in resolved_pwd:
+            raise RuntimeError(
+                "初始化超级管理员必须通过环境变量 INIT_ADMIN_PASSWORD 显式提供至少 8 位高强度密码"
+            )
+        admin = User(
+            username="admin",
+            password_hash=hash_password(resolved_pwd.strip()),
+            real_name="系统超级管理员",
+            email="admin@netops.local",
+            department_id=dept.id,
+            is_superuser=True,
+            is_active=True,
+            must_change_password=True,
+        )
+        admin.roles = [role_map["super_admin"]]
+        db.add(admin)
+        db.flush()
+
+    # 演示数据仅在非生产环境且显式开启 SEED_DEMO_DATA 时写入
+    if active_cfg.APP_ENV != "production" and active_cfg.SEED_DEMO_DATA:
+        _seed_demo_data(db, admin=admin, dept=dept, site=site)
 
 
 def main() -> None:
@@ -256,7 +290,7 @@ def main() -> None:
         init_dictionaries(db)
         init_rbac_and_seed(db)
         db.commit()
-    print("[OK] 数据库字典、4个默认角色、权限、超管及多厂商测试设备初始化完成。")
+    print("[OK] 数据库字典、4个默认角色、14项权限与基础组织数据初始化完成。")
 
 
 if __name__ == "__main__":

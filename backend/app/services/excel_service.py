@@ -589,10 +589,20 @@ class ExcelService:
         parsed_entries: list[dict[str, Any]] = list(task.staging_data)
         strategy = payload.duplicate_strategy
 
-        # 3. 原子状态抢占：UPDATE import_tasks SET status='processing' WHERE task_no=:no AND status='previewed'
-        claimed = self.task_repo.claim_for_processing(payload.task_no, strategy)
+        # 3. 原子状态抢占：UPDATE import_tasks SET status='processing'
+        #    WHERE task_no=:no AND status='previewed' AND (expires_at IS NULL OR expires_at > :now)
+        claim_time = datetime.now(timezone.utc)
+        claimed = self.task_repo.claim_for_processing(payload.task_no, strategy, now=claim_time)
         self.db.commit()
         if claimed == 0:
+            latest = self.task_repo.get_by_task_no(payload.task_no)
+            if latest and latest.expires_at and _as_utc(latest.expires_at) <= claim_time:
+                if latest.status == "previewed":
+                    latest.status = "expired"
+                    latest.staging_data = None
+                    latest.finished_at = claim_time
+                    self.db.commit()
+                raise AppException("预检任务已过期，请重新上传文件预检", code=40050)
             raise ConflictException("该导入任务正在执行或已被处理，不可重复确认")
 
         # 重新加载已抢占的任务对象

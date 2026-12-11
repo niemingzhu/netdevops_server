@@ -17,7 +17,7 @@ from app.schemas.auth import (
     LoginRequest,
     LogoutRequest,
     RefreshTokenRequest,
-    TokenResponse,
+    SessionTokenResponse,
 )
 from app.schemas.common import ApiResponse, ok
 from app.services.auth_service import AuthService
@@ -32,7 +32,7 @@ def _extract_device_info(request: Request, client_ip: str | None) -> str:
 
 
 def _set_auth_cookies(response: Response, refresh_token: str) -> None:
-    """将 Refresh Token 写入 HttpOnly + Secure + SameSite Cookie，并签发配套双提交 CSRF Cookie"""
+    """将 Refresh Token 仅通过 HttpOnly + Secure + SameSite Cookie 下发，并签发配套双提交 CSRF Cookie"""
     max_age = settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400
     secure_flag = settings.effective_cookie_secure
 
@@ -88,34 +88,34 @@ def get_captcha(db: Session = Depends(get_db)) -> ApiResponse[CaptchaResponse]:
     return ok(data)
 
 
-@router.post("/login", response_model=ApiResponse[TokenResponse], summary="用户登录")
+@router.post("/login", response_model=ApiResponse[SessionTokenResponse], summary="用户登录")
 def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
-) -> ApiResponse[TokenResponse]:
+) -> ApiResponse[SessionTokenResponse]:
     client_ip = get_client_ip(request)
-    data = AuthService(db).login(
+    issued = AuthService(db).login(
         payload,
         client_ip=client_ip,
         device_info=_extract_device_info(request, client_ip),
     )
-    _set_auth_cookies(response, data.refresh_token)
-    return ok(data, message="登录成功")
+    _set_auth_cookies(response, issued.refresh_token)
+    return ok(issued.to_session_response(), message="登录成功")
 
 
 @router.post(
     "/refresh",
-    response_model=ApiResponse[TokenResponse],
-    summary="刷新 Access Token（HttpOnly Cookie + CSRF 校验 + 一次性轮换）",
+    response_model=ApiResponse[SessionTokenResponse],
+    summary="刷新 Access Token（HttpOnly Cookie + CSRF 校验 + 数据库原子轮换）",
 )
 def refresh_token(
     request: Request,
     response: Response,
     payload: RefreshTokenRequest | None = Body(default=None),
     db: Session = Depends(get_db),
-) -> ApiResponse[TokenResponse]:
+) -> ApiResponse[SessionTokenResponse]:
     raw_refresh = payload.refresh_token if payload and payload.refresh_token else None
     using_cookie = False
     if not raw_refresh:
@@ -130,7 +130,7 @@ def refresh_token(
 
     client_ip = get_client_ip(request)
     try:
-        data = AuthService(db).refresh_token(
+        issued = AuthService(db).refresh_token(
             RefreshTokenRequest(refresh_token=raw_refresh),
             client_ip=client_ip,
             device_info=_extract_device_info(request, client_ip),
@@ -140,8 +140,8 @@ def refresh_token(
             _clear_auth_cookies(response)
         raise
 
-    _set_auth_cookies(response, data.refresh_token)
-    return ok(data, message="刷新成功")
+    _set_auth_cookies(response, issued.refresh_token)
+    return ok(issued.to_session_response(), message="刷新成功")
 
 
 @router.post("/logout", response_model=ApiResponse[None], summary="退出登录并撤销服务端会话")

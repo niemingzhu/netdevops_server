@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 
 logger = logging.getLogger("netops.captcha")
 
@@ -29,6 +29,7 @@ class CaptchaBackend(Protocol):
     def set(self, captcha_id: str, code: str, ttl_seconds: int) -> None: ...
     def pop(self, captcha_id: str) -> str | None: ...
     def peek(self, captcha_id: str) -> str | None: ...
+    def ping(self) -> bool: ...
 
 
 @dataclass
@@ -38,7 +39,7 @@ class _CaptchaEntry:
 
 
 class MemoryCaptchaBackend:
-    """单进程线程安全内存存储（本地开发/测试默认）"""
+    """单进程线程安全内存存储（仅限本地开发/测试环境使用）"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -78,6 +79,9 @@ class MemoryCaptchaBackend:
                 return None
             return entry.code
 
+    def ping(self) -> bool:
+        return True
+
 
 class RedisCaptchaBackend:
     """基于 Redis 的多 Worker 共享验证码存储（TTL 自动过期 + 一次性原子消费）"""
@@ -102,7 +106,6 @@ class RedisCaptchaBackend:
 
     def pop(self, captcha_id: str) -> str | None:
         key = self._key(captcha_id)
-        # 优先使用 Redis 6.2+ 原生 GETDEL 原子读取并删除；兼容旧版 Redis 回退 Lua 原子脚本
         if hasattr(self._redis, "getdel"):
             try:
                 return self._decode(self._redis.getdel(key))
@@ -110,7 +113,6 @@ class RedisCaptchaBackend:
                 pass
         if hasattr(self._redis, "eval"):
             return self._decode(self._redis.eval(_LUA_GETDEL, 1, key))
-        # 极端兜底（仅适用于极简 mock）
         val = self._redis.get(key)
         if val is not None:
             self._redis.delete(key)
@@ -119,26 +121,52 @@ class RedisCaptchaBackend:
     def peek(self, captcha_id: str) -> str | None:
         return self._decode(self._redis.get(self._key(captcha_id)))
 
+    def ping(self) -> bool:
+        return bool(self._redis.ping())
 
-def _build_default_backend() -> CaptchaBackend:
-    if settings.REDIS_URL:
+
+def build_captcha_backend(cfg: Settings | None = None) -> CaptchaBackend:
+    """
+    构建验证码存储后端：
+    - 生产环境（APP_ENV == 'production'）：强制使用 Redis 且执行 ping() 校验，失败直接 Fail-Closed 抛出 RuntimeError，绝不静默回退内存。
+    - 开发/测试环境：配置了 REDIS_URL 时优先连接 Redis，未配置时允许使用单进程内存后端。
+    """
+    active_cfg = cfg or settings
+    if active_cfg.APP_ENV == "production":
+        if not active_cfg.REDIS_URL:
+            raise RuntimeError("生产环境必须配置 REDIS_URL，禁止验证码回退单进程内存存储")
         try:
             import redis  # type: ignore[import-not-found]
 
             client = redis.Redis.from_url(
-                settings.REDIS_URL,
+                active_cfg.REDIS_URL,
                 decode_responses=True,
                 socket_connect_timeout=2,
                 socket_timeout=2,
             )
-            logger.info("图形验证码已启用 Redis 共享存储后端")
-            return RedisCaptchaBackend(client, prefix=settings.CAPTCHA_REDIS_PREFIX)
+            client.ping()
+            logger.info("生产环境图形验证码已连接共享 Redis 存储")
+            return RedisCaptchaBackend(client, prefix=active_cfg.CAPTCHA_REDIS_PREFIX)
         except Exception as exc:
-            logger.warning("初始化 Redis 验证码存储失败，回退至单进程内存模式: %s", exc)
-    elif settings.APP_ENV == "production":
-        logger.warning(
-            "生产环境未配置 REDIS_URL，图形验证码当前运行在单进程内存模式，多 Worker 部署请务必配置 REDIS_URL"
-        )
+            logger.error("生产环境 Redis 验证码存储不可用，已阻止启动（Fail-Closed）: %s", exc)
+            raise RuntimeError(f"生产环境 Redis 验证码存储连接失败: {exc}") from exc
+
+    if active_cfg.REDIS_URL:
+        try:
+            import redis  # type: ignore[import-not-found]
+
+            client = redis.Redis.from_url(
+                active_cfg.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+            client.ping()
+            logger.info("图形验证码已启用 Redis 共享存储后端")
+            return RedisCaptchaBackend(client, prefix=active_cfg.CAPTCHA_REDIS_PREFIX)
+        except Exception as exc:
+            logger.warning("非生产环境初始化 Redis 验证码存储失败，回退至单进程内存模式: %s", exc)
+
     return MemoryCaptchaBackend()
 
 
@@ -146,7 +174,7 @@ class CaptchaStore:
     """图形验证码管理器（支持 Redis / 内存双后端、TTL 过期与一次性原子消费防重放）"""
 
     def __init__(self, backend: CaptchaBackend | None = None) -> None:
-        self._backend: CaptchaBackend = backend or _build_default_backend()
+        self._backend: CaptchaBackend = backend or build_captcha_backend()
 
     def set_backend(self, backend: CaptchaBackend) -> None:
         self._backend = backend
@@ -154,6 +182,12 @@ class CaptchaStore:
     @property
     def backend_name(self) -> str:
         return type(self._backend).__name__
+
+    def is_healthy(self) -> bool:
+        try:
+            return self._backend.ping()
+        except Exception:
+            return False
 
     def _render_svg(self, code: str) -> str:
         width, height = 132, 42
@@ -221,7 +255,6 @@ class CaptchaStore:
     def verify(self, captcha_id: str | None, captcha_code: str | None) -> bool:
         if not captcha_id or not captcha_code:
             return False
-        # 无论成功与否立即原子消费删除，防止暴力猜测与重放攻击
         expected = self._backend.pop(captcha_id.strip())
         if not expected:
             return False

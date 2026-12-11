@@ -7,9 +7,18 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 
 logger = logging.getLogger("netops.rate_limiter")
+
+# 原子递增并设置首次窗口过期时间的 Lua 脚本，避免 INCR 与 EXPIRE 分离导致永久无过期键
+_LUA_INCR_WITH_EXPIRE = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
 
 
 @dataclass
@@ -25,10 +34,11 @@ class RateLimitBackend(Protocol):
     def set_lock(self, key: str, lockout_seconds: int) -> None: ...
     def clear(self, *keys: str) -> None: ...
     def reset_all(self) -> None: ...
+    def ping(self) -> bool: ...
 
 
 class MemoryRateLimitBackend:
-    """线程安全内存限流存储（单进程开发/测试默认）"""
+    """线程安全内存限流存储（仅限单进程开发/测试默认）"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -73,9 +83,12 @@ class MemoryRateLimitBackend:
             self._counters.clear()
             self._locks.clear()
 
+    def ping(self) -> bool:
+        return True
+
 
 class RedisRateLimitBackend:
-    """基于 Redis 的多 Worker 共享登录限流存储"""
+    """基于 Redis 的多 Worker 共享登录限流存储（Lua 原子计数与 TTL 更新）"""
 
     def __init__(self, redis_client: Any, prefix: str = "netops:login_rl:") -> None:
         self._redis = redis_client
@@ -90,6 +103,8 @@ class RedisRateLimitBackend:
 
     def incr_failure(self, key: str, window_seconds: int) -> int:
         full_key = self._k(key)
+        if hasattr(self._redis, "eval"):
+            return int(self._redis.eval(_LUA_INCR_WITH_EXPIRE, 1, full_key, window_seconds))
         count = int(self._redis.incr(full_key))
         if count == 1:
             self._redis.expire(full_key, window_seconds)
@@ -103,25 +118,54 @@ class RedisRateLimitBackend:
             self._redis.delete(*(self._k(k) for k in keys))
 
     def reset_all(self) -> None:
-        # 仅在测试中使用，生产环境不清空整个 Redis
         pass
 
+    def ping(self) -> bool:
+        return bool(self._redis.ping())
 
-def _build_rate_limit_backend() -> RateLimitBackend:
-    if settings.REDIS_URL:
+
+def build_rate_limit_backend(cfg: Settings | None = None) -> RateLimitBackend:
+    """
+    构建登录限流存储后端：
+    - 生产环境（APP_ENV == 'production'）：强制使用共享 Redis 且执行 ping() 探测，不可用时 Fail-Closed 直接抛出 RuntimeError。
+    - 开发/测试环境：配置了 REDIS_URL 时优先使用 Redis，未配置时使用单进程内存后端。
+    """
+    active_cfg = cfg or settings
+    if active_cfg.APP_ENV == "production":
+        if not active_cfg.REDIS_URL:
+            raise RuntimeError("生产环境必须配置 REDIS_URL，禁止登录限流回退单进程内存存储")
         try:
             import redis  # type: ignore[import-not-found]
 
             client = redis.Redis.from_url(
-                settings.REDIS_URL,
+                active_cfg.REDIS_URL,
                 decode_responses=True,
                 socket_connect_timeout=2,
                 socket_timeout=2,
             )
-            logger.info("登录频率限制已启用 Redis 共享存储后端")
-            return RedisRateLimitBackend(client, prefix=settings.RATE_LIMIT_REDIS_PREFIX)
+            client.ping()
+            logger.info("生产环境登录限流已连接共享 Redis 存储")
+            return RedisRateLimitBackend(client, prefix=active_cfg.RATE_LIMIT_REDIS_PREFIX)
         except Exception as exc:
-            logger.warning("初始化 Redis 限流存储失败，回退至单进程内存模式: %s", exc)
+            logger.error("生产环境 Redis 登录限流存储不可用，已阻止启动（Fail-Closed）: %s", exc)
+            raise RuntimeError(f"生产环境 Redis 登录限流存储连接失败: {exc}") from exc
+
+    if active_cfg.REDIS_URL:
+        try:
+            import redis  # type: ignore[import-not-found]
+
+            client = redis.Redis.from_url(
+                active_cfg.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+            client.ping()
+            logger.info("登录频率限制已启用 Redis 共享存储后端")
+            return RedisRateLimitBackend(client, prefix=active_cfg.RATE_LIMIT_REDIS_PREFIX)
+        except Exception as exc:
+            logger.warning("非生产环境初始化 Redis 限流存储失败，回退至单进程内存模式: %s", exc)
+
     return MemoryRateLimitBackend()
 
 
@@ -129,10 +173,20 @@ class LoginRateLimiter:
     """账号 + IP 双维度登录失败频率限制与临时锁定保护"""
 
     def __init__(self, backend: RateLimitBackend | None = None) -> None:
-        self._backend: RateLimitBackend = backend or _build_rate_limit_backend()
+        self._backend: RateLimitBackend = backend or build_rate_limit_backend()
 
     def set_backend(self, backend: RateLimitBackend) -> None:
         self._backend = backend
+
+    @property
+    def backend_name(self) -> str:
+        return type(self._backend).__name__
+
+    def is_healthy(self) -> bool:
+        try:
+            return self._backend.ping()
+        except Exception:
+            return False
 
     @staticmethod
     def _norm_account(username: str | None) -> str:
@@ -168,7 +222,7 @@ class LoginRateLimiter:
         client_ip: str | None = None,
         count_account: bool = True,
     ) -> RateLimitCheckResult:
-        """记录登录失败；验证码错误时建议 count_account=False 仅计入 IP，避免恶意 DoS 锁他人账号"""
+        """记录登录失败；验证码错误时 count_account=False 仅计入 IP，避免恶意 DoS 锁他人账号"""
         if not settings.LOGIN_RATE_LIMIT_ENABLED:
             return RateLimitCheckResult(allowed=True)
 

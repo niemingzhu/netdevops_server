@@ -94,6 +94,7 @@ export function BasicLayout() {
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
   const [pwdLoading, setPwdLoading] = useState(false);
   const [pwdForm] = Form.useForm();
+  const forceChangePwd = Boolean(user?.must_change_password);
 
   const menuItems = useMemo(
     () => filterMenuItems(APP_MENU_ITEMS, hasPermission, collapsed),
@@ -286,10 +287,15 @@ export function BasicLayout() {
       </Layout>
 
       <Modal
-        title="修改登录密码"
-        open={pwdModalOpen}
+        title={forceChangePwd ? '首次登录请修改初始密码' : '修改登录密码'}
+        open={pwdModalOpen || forceChangePwd}
         onOk={handleChangePassword}
+        closable={!forceChangePwd}
+        maskClosable={!forceChangePwd}
+        keyboard={!forceChangePwd}
+        cancelButtonProps={forceChangePwd ? { style: { display: 'none' } } : undefined}
         onCancel={() => {
+          if (forceChangePwd) return;
           setPwdModalOpen(false);
           pwdForm.resetFields();
         }}

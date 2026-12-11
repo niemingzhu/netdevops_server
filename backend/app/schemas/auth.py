@@ -39,11 +39,16 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=8, max_length=128, description="新密码（至少 8 位）")
 
 
-class TokenResponse(BaseModel):
+class SessionTokenResponse(BaseModel):
+    """浏览器会话响应模型：严禁在 JSON 响应体中暴露 Refresh Token（仅通过 HttpOnly Cookie 下发）"""
+
     access_token: str
-    refresh_token: str
     token_type: str = "bearer"
     expires_in: int = Field(..., description="Access Token 有效期（秒）")
+
+
+# 兼容既有类型引用别名
+TokenResponse = SessionTokenResponse
 
 
 class CurrentUserResponse(BaseModel):
@@ -57,6 +62,7 @@ class CurrentUserResponse(BaseModel):
     department_id: int | None = None
     is_active: bool
     is_superuser: bool
+    must_change_password: bool = False
     last_login_at: datetime | None = None
     roles: list[str] = Field(default_factory=list, description="角色编码列表")
     permissions: list[str] = Field(default_factory=list, description="权限编码列表")

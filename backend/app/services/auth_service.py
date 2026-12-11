@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -30,9 +31,26 @@ from app.schemas.auth import (
     CurrentUserResponse,
     LoginRequest,
     RefreshTokenRequest,
-    TokenResponse,
+    SessionTokenResponse,
 )
 from app.services.audit_service import AuditService
+
+
+@dataclass(frozen=True)
+class IssuedSessionTokens:
+    """内部令牌签发结果（refresh_token 仅由路由层写入 HttpOnly Cookie，严禁直接作为 JSON 返回）"""
+
+    access_token: str
+    refresh_token: str
+    token_type: str
+    expires_in: int
+
+    def to_session_response(self) -> SessionTokenResponse:
+        return SessionTokenResponse(
+            access_token=self.access_token,
+            token_type=self.token_type,
+            expires_in=self.expires_in,
+        )
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -62,7 +80,7 @@ class AuthService:
         *,
         family_id: str | None = None,
         device_info: str | None = None,
-    ) -> tuple[TokenResponse, str]:
+    ) -> tuple[IssuedSessionTokens, str]:
         """签发一组双 Token 并在 refresh_tokens 表持久化 Refresh Token 哈希状态"""
         access_token = create_access_token(
             subject=user.id,
@@ -84,7 +102,7 @@ class AuthService:
             device_info=(device_info or "")[:255] or None,
         )
         self.token_repo.create(record)
-        tokens = TokenResponse(
+        tokens = IssuedSessionTokens(
             access_token=access_token,
             refresh_token=refresh_token,
             token_type="bearer",
@@ -105,7 +123,7 @@ class AuthService:
         payload: LoginRequest,
         client_ip: str | None = None,
         device_info: str | None = None,
-    ) -> TokenResponse:
+    ) -> IssuedSessionTokens:
         username = payload.username.strip()
 
         # 1. 登录频率限制检查（账号 + IP 双维度）
@@ -221,7 +239,10 @@ class AuthService:
         payload: RefreshTokenRequest,
         client_ip: str | None = None,
         device_info: str | None = None,
-    ) -> TokenResponse:
+    ) -> IssuedSessionTokens:
+        if not payload.refresh_token:
+            raise UnauthorizedException("未提供 Refresh Token，请重新登录")
+
         # 1. 验证 Refresh Token JWT 签名、有效期、iss、aud 与类型
         try:
             claims = decode_token(payload.refresh_token)
@@ -236,53 +257,70 @@ class AuthService:
         if not sub or not str(sub).isdigit() or not jti or not isinstance(jti, str):
             raise UnauthorizedException("令牌主体或唯一标识无效")
 
-        # 2. 检查数据库中 Refresh Token 状态与哈希一致性
-        stored = self.token_repo.get_by_jti(jti)
         incoming_hash = hash_token(payload.refresh_token)
-        if not stored or not secrets.compare_digest(stored.token_hash, incoming_hash):
-            raise UnauthorizedException("Refresh Token 无效或会话不存在，请重新登录")
-
         now = datetime.now(timezone.utc)
 
-        # 3. 发现已撤销/已轮换的旧 Token 被重复使用 -> 立即吊销整个会话家族（防重放盗用）
-        if stored.revoked_at is not None:
-            self.token_repo.revoke_family(stored.family_id, revoked_at=now)
-            self.audit.record(
-                module="认证中心",
-                action="检测到 Refresh Token 重放风险，已吊销对应会话",
-                http_method="POST",
-                request_path="/api/v1/auth/refresh",
-                user_id=stored.user_id,
-                client_ip=client_ip,
-                request_params={"jti": jti, "family_id": stored.family_id},
-                status_code=401,
-                is_success=False,
-                error_message="旧 Refresh Token 被重复使用，会话已强制撤销",
+        # 2. 数据库级原子抢占旧令牌：仅当 revoked_at IS NULL AND expires_at > :now 时成功更新 1 行
+        claimed = self.token_repo.claim_active_token(jti=jti, token_hash=incoming_hash, now=now)
+
+        if claimed == 0:
+            stored = self.token_repo.get_by_jti(jti)
+            if not stored or not secrets.compare_digest(stored.token_hash, incoming_hash):
+                raise UnauthorizedException("Refresh Token 无效或会话不存在，请重新登录")
+
+            # 已被撤销/已轮换的旧 Token 再次被使用 -> 判定为重放风险，级联吊销整个会话家族
+            if stored.revoked_at is not None:
+                self.token_repo.revoke_family(stored.family_id, revoked_at=now)
+                self.audit.record(
+                    module="认证中心",
+                    action="检测到 Refresh Token 重放风险，已吊销对应会话",
+                    http_method="POST",
+                    request_path="/api/v1/auth/refresh",
+                    user_id=stored.user_id,
+                    client_ip=client_ip,
+                    request_params={"jti": jti, "family_id": stored.family_id},
+                    status_code=401,
+                    is_success=False,
+                    error_message="旧 Refresh Token 被重复使用，会话已强制撤销",
+                )
+                self.db.commit()
+                raise UnauthorizedException("检测到会话令牌异常重放，当前会话已撤销，请重新登录")
+
+            # 令牌已过期
+            if _as_utc(stored.expires_at) <= now:
+                stored.revoked_at = now
+                self.db.commit()
+                raise UnauthorizedException("Refresh Token 已过期，请重新登录")
+
+            raise UnauthorizedException("Refresh Token 并发刷新冲突，请重新登录")
+
+        # 3. 原子抢占成功：在同一数据库事务中校验用户、签发新令牌、更新替换关系；任一步失败全部回滚
+        try:
+            stored = self.token_repo.get_by_jti(jti)
+            if not stored:
+                self.db.rollback()
+                raise UnauthorizedException("Refresh Token 无效或会话不存在，请重新登录")
+
+            user = self.rbac_repo.get_user_by_id(int(sub))
+            if not user or not user.is_active or user.id != stored.user_id:
+                self.token_repo.revoke_family(stored.family_id, revoked_at=now)
+                self.db.commit()
+                raise UnauthorizedException("用户不存在或已被禁用")
+
+            new_tokens, new_jti = self._issue_session_tokens(
+                user,
+                family_id=stored.family_id,
+                device_info=device_info or stored.device_info,
             )
+            self.token_repo.set_replaced_by(jti=jti, new_jti=new_jti)
             self.db.commit()
-            raise UnauthorizedException("检测到会话令牌异常重放，当前会话已撤销，请重新登录")
-
-        if _as_utc(stored.expires_at) <= now:
-            stored.revoked_at = now
-            self.db.commit()
-            raise UnauthorizedException("Refresh Token 已过期，请重新登录")
-
-        user = self.rbac_repo.get_user_by_id(int(sub))
-        if not user or not user.is_active or user.id != stored.user_id:
-            self.token_repo.revoke_family(stored.family_id, revoked_at=now)
-            self.db.commit()
-            raise UnauthorizedException("用户不存在或已被禁用")
-
-        # 4. 一次性轮换：先签发新 Token（沿用同一 family_id），再将旧 Token 标记为已撤销并指向新 jti
-        new_tokens, new_jti = self._issue_session_tokens(
-            user,
-            family_id=stored.family_id,
-            device_info=device_info or stored.device_info,
-        )
-        stored.revoked_at = now
-        stored.replaced_by_jti = new_jti
-        self.db.commit()
-        return new_tokens
+            return new_tokens
+        except UnauthorizedException:
+            raise
+        except Exception:
+            # 确保新令牌创建或更新失败时，旧令牌的撤销操作随事务一并回滚
+            self.db.rollback()
+            raise
 
     def logout(
         self,
@@ -298,7 +336,6 @@ class AuthService:
             if stored and stored.user_id == current_user.id:
                 revoked_count = self.token_repo.revoke_family(stored.family_id, revoked_at=now)
             else:
-                # 兜底：若传入的 token 找不到对应记录，撤销当前用户所有活跃会话
                 revoked_count = self.token_repo.revoke_all_for_user(current_user.id, revoked_at=now)
         else:
             revoked_count = self.token_repo.revoke_all_for_user(current_user.id, revoked_at=now)
@@ -332,6 +369,7 @@ class AuthService:
             department_id=current_user.department_id,
             is_active=current_user.is_active,
             is_superuser=current_user.is_superuser,
+            must_change_password=current_user.must_change_password,
             last_login_at=current_user.last_login_at,
             roles=role_codes,
             permissions=all_perms,
@@ -349,6 +387,7 @@ class AuthService:
             raise AppException("新密码不能与原密码相同", code=40002)
 
         current_user.password_hash = hash_password(payload.new_password)
+        current_user.must_change_password = False
         # 修改密码后撤销该用户所有历史 Refresh Token 会话，强制重新登录
         self.token_repo.revoke_all_for_user(current_user.id)
         self.audit.record(

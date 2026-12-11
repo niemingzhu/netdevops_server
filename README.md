@@ -14,14 +14,18 @@
 * **Excel 两阶段安全导入与游标流式导出**：
   * 动态生成带必填高亮、隐藏字典下拉验证与填表说明的 `.xlsx` 标准模板。
   * **前置资源与安全防护**：64 KiB 分块读取上传文件（超限立即中止返 `413`），校验 ZIP 结构、防路径遍历、解压后大小与工作表/行数/解析耗时上限。
-  * **数据库共享暂存与并发防重**：预检数据存入 `import_tasks.staging_data`（支持多实例共享，默认 24 小时自动过期清理），确认阶段通过原子状态抢占（`previewed -> processing`）防止并发重复导入；按操作人隔离导入任务（支持 `import:manage_all` 跨用户管理），前端弹窗支持执行中防关闭与超时/断网状态恢复查询。
+  * **数据库共享暂存与原子抢占防重**：预检数据存入 `import_tasks.staging_data`（多实例共享，默认 24 小时自动过期清理），确认阶段执行 `UPDATE ... WHERE task_no=:no AND status='previewed' AND expires_at > :now` 原子抢占，同时防范并发重复导入与过期竞态窗口；按操作人隔离导入任务（支持 `import:manage_all` 跨用户管理），前端弹窗支持执行中防关闭与超时/断网状态恢复查询。
   * **游标分批流式导出**：按主键倒序游标分批读取设备并流式输出 `.xlsx`，自动中和 `=` / `+` / `-` / `@` 等公式注入载荷，且严禁导出任何凭据字段。
 * **加密凭据模板与安全隔离**：设备资产表不存储任何明文密码；独立 `device_credentials` 表采用 `Fernet (AES-128-CBC + HMAC-SHA256)` 加密存储 SSH 密码、Enable 密码、SSH 私钥、SNMP Community 与 SNMPv3 密钥，API 与前端仅展示 `has_*` 脱敏配置状态。
-* **企业级认证与会话安全**：
-  * **内存短期 Access Token + HttpOnly Refresh Cookie**：Access Token 有效期 15 分钟且仅存前端内存（不落 `localStorage`），Refresh Token 存放于 `HttpOnly + Secure + SameSite` Cookie，刷新接口强制 Double-Submit CSRF 校验（`X-CSRF-Token`）。
-  * **Refresh Token 持久化轮换与重放吊销**：`refresh_tokens` 表持久化 SHA-256 哈希，刷新采用一次性轮换；检测到旧 Token 重放时级联吊销整个会话家族；退出登录、改密或禁用账号立即撤销服务端会话。
-  * **JWT 声明与登录防爆破**：强制签发并校验 `iss`/`aud`/`jti`/`sub`/`exp`/`iat`；内置一次性 SVG 图形验证码与账号/IP 双维度登录失败频率限制（`HTTP 429`），支持 Redis 多 Worker 共享存储与本地内存自动回退；全站启用 CSP 内容安全策略与安全响应头。
-* **全链路审计与字段级 Diff 追踪**：每次资产增删改与批量导入均自动写入 `asset_change_logs`，前端支持字段级红绿前后对比表格与原始 JSON 快照双视图；所有业务接口均记录带 `Request-ID` 与客户端 IP 的操作审计日志，并自动对密码与 Token 字段递归脱敏。
+* **企业级认证与生产运行边界**：
+  * **内存短期 Access Token + HttpOnly Refresh Cookie**：Access Token 默认 15 分钟短有效期且仅存前端内存（不落 `localStorage`）；登录与刷新 JSON 响应体**严禁返回 `refresh_token`**，Refresh Token 仅通过 `HttpOnly + Secure + SameSite` Cookie 下发，刷新接口强制 Double-Submit CSRF 校验（`X-CSRF-Token`）。
+  * **Refresh Token 数据库原子轮换与重放吊销**：`refresh_tokens` 表持久化 SHA-256 哈希，刷新采用数据库级原子条件更新抢占消费权（防并发多兑）并在同一事务内写入新令牌与替换关系（失败自动回滚）；检测到旧 Token 重放时级联吊销整个会话家族；退出登录、改密或禁用账号立即撤销服务端会话。
+  * **生产环境安全约束（Fail-Closed）**：
+    * 强制签发并校验 JWT `iss`/`aud`/`jti`/`sub`/`exp`/`iat`；内置一次性 SVG 图形验证码与账号/IP 双维度登录限流（Lua 原子脚本）；生产环境 Redis 缺失或不可用时阻止启动（`GET /health` 同步探测并返回 `503`），绝不静默回退单进程内存。
+    * 生产环境 `CORS_ORIGINS` 强制要求显式 HTTPS 白名单，禁止 `*` 或空列表。
+    * 基于 `TRUSTED_PROXIES` 可信代理网段白名单解析 `X-Forwarded-For`，非可信来源伪造的转发头一律忽略。
+    * 初始化脚本无硬编码管理员密码（必须通过 `INIT_ADMIN_PASSWORD` 显式提供），默认不创建演示数据（`SEED_DEMO_DATA=false`），重复执行不重置已有管理员密码，初始管理员首次登录强制修改密码（`must_change_password`）。
+* **全链路审计与字段级 Diff 追踪**：每次资产增删改与批量导入均自动写入 `asset_change_logs`，前端支持字段级红绿前后对比表格与原始 JSON 快照双视图；所有业务接口均记录带 `Request-ID` 与可信客户端 IP 的操作审计日志，并自动对密码与 Token 字段递归脱敏。
 
 ---
 
@@ -32,7 +36,7 @@
 | **前端** | React 19、TypeScript 5.7、Vite 6、Ant Design 6（原生支持 React 19）、React Router 7、TanStack Query 5、Zustand 5、Axios、ECharts 5、Day.js |
 | **后端** | Python 3.11+、FastAPI、SQLAlchemy 2.x、Pydantic v2、Alembic、python-jose、Passlib (Bcrypt)、Cryptography (Fernet)、OpenPyXL、Redis 5、Uvicorn |
 | **数据库与缓存** | SQLite（本地开发默认）、PostgreSQL 16（生产环境推荐，已内置正式初始迁移脚本）；Redis 7（生产多 Worker 共享验证码与登录限流） |
-| **测试与构建** | Pytest（21 项后端内存 SQLite 隔离自动化用例）、Alembic 升降级验证、`tsc -b && vite build`（前端严格类型检查与分包构建） |
+| **容器化与测试** | Docker Compose（PostgreSQL 16 + Redis 7 + Backend 4 Workers + Frontend Nginx）、Pytest（28 项自动化测试）、Alembic 升降级验证、`tsc -b && vite build` |
 
 ---
 
@@ -40,46 +44,46 @@
 
 ```text
 .
+├── docker-compose.yml                # 生产环境容器编排（PostgreSQL 16 + Redis 7 + Backend + Nginx）
+├── .env.prod.example                 # 生产环境 Docker Compose 变量模板
 ├── backend/                          # FastAPI 后端服务
+│   ├── Dockerfile                    # Python 3.11 非 root 生产镜像（自动执行 Alembic 迁移）
 │   ├── alembic/
 │   │   ├── env.py
 │   │   └── versions/
-│   │       └── 0001_initial_schema.py # 生产可用初始迁移脚本（完整 14 张核心表与索引）
+│   │       └── 0001_initial_schema.py # 正式初始迁移脚本（完整 14 张核心表与索引）
 │   ├── app/
 │   │   ├── api/
-│   │   │   ├── deps.py               # JWT 鉴权与 require_permissions RBAC 依赖
-│   │   │   └── v1/                   # RESTful API 路由（auth/dashboard/devices/import_export/credentials/dictionaries/sites/departments/users/roles/logs）
-│   │   ├── core/                     # 配置、JWT/Fernet 安全、Redis/内存验证码与限流、权限编码、异常处理、按天轮转日志
+│   │   │   ├── deps.py               # JWT 鉴权、TRUSTED_PROXIES 可信 IP 解析与 RBAC 依赖
+│   │   │   └── v1/                   # RESTful API 路由
+│   │   ├── core/                     # 配置（含生产安全强校验）、JWT/Fernet、Redis Fail-Closed 验证码与限流、权限、日志
 │   │   ├── db/                       # DeclarativeBase、双库适配类型、Session 管理
-│   │   ├── models/                   # SQLAlchemy 2.x ORM 模型（14 张核心表，含 refresh_tokens）
-│   │   ├── repositories/             # 数据仓储层（13 维筛选、原子乐观锁、游标导出、任务抢占与隔离）
+│   │   ├── models/                   # SQLAlchemy 2.x ORM 模型（14 张核心表）
+│   │   ├── repositories/             # 数据仓储层（原子乐观锁、Token 原子抢占、导入过期原子抢占、游标导出）
 │   │   ├── schemas/                  # Pydantic v2 请求校验与脱敏响应模型
 │   │   ├── services/                 # 核心业务层（会话轮换认证、设备 Diff、Excel 引擎、审计）
 │   │   ├── utils/                    # Excel 模板/错误报告/防公式注入流式导出工具
-│   │   └── tests/                    # Pytest 自动化测试套件（21 项全量用例）
-│   ├── scripts/init_db.py            # 幂等初始化脚本（4 角色、14 权限、字典、超管、演示设备）
+│   │   └── tests/                    # Pytest 自动化测试套件（28 项全量用例，含安全专项 T01-T14）
+│   ├── scripts/init_db.py            # 幂等初始化脚本（强制环境变量口令、生产禁演示数据）
 │   ├── requirements.txt
 │   ├── .env.example
 │   └── README.md                     # 后端专项说明文档
 │
 ├── frontend/                         # React 19 + TypeScript 前端应用
+│   ├── Dockerfile                    # 多阶段构建镜像（Node 22 构建 -> Nginx 1.27 托管）
+│   ├── nginx.conf                    # 生产 Nginx 配置（12MB 限流、CSP/安全头、SPA 回退、防伪造 XFF 反代）
 │   ├── index.html                    # SPA 入口 HTML（含 CSP 内容安全策略）
 │   ├── src/
-│   │   ├── api/                      # Axios 实例（withCredentials + CSRF + 401 无感刷新）与分模块 API
+│   │   ├── api/                      # Axios 实例（withCredentials + CSRF + 401 单飞刷新）与分模块 API
 │   │   ├── components/               # 路由/按钮权限守卫、ECharts 封装、三步防重/可恢复 Excel 导入弹窗
-│   │   ├── hooks/                    # usePermission、useDict（字典缓存 Hook）
-│   │   ├── layouts/                  # BasicLayout（浅色极简分组侧边栏 + 顶部导航 + 个人中心）
-│   │   ├── pages/
-│   │   │   ├── login/                # 左右分栏动态拓扑背景登录页（集成一次性图形验证码）
-│   │   │   ├── dashboard/            # 资产统计仪表盘
-│   │   │   ├── assets/               # 设备台账、加密凭据模板、全局资产变更记录
-│   │   │   ├── system/               # 用户、角色权限、数据字典、物理站点、部门组织、操作审计日志
-│   │   │   └── exception/            # 403 / 404 异常页
+│   │   ├── hooks/                    # usePermission、useDict
+│   │   ├── layouts/                  # BasicLayout（浅色分组侧边栏 + 首次登录强制改密弹窗）
+│   │   ├── pages/                    # 登录页（拓扑背景+图形验证码）、仪表盘、设备台账、凭据、系统与审计页
 │   │   ├── router/                   # 懒加载路由与分组菜单配置
 │   │   ├── stores/                   # Zustand 内存认证态（不存 localStorage）与应用布局态
 │   │   ├── types/                    # TypeScript 接口契约定义
 │   │   └── utils/                    # Blob 流下载与中文文件名解析工具
-│   ├── vite.config.ts                # Vite 代理（/api、/health -> 8000）与生产拆包配置
+│   ├── vite.config.ts
 │   ├── package.json
 │   ├── .env.example
 │   └── README.md                     # 前端专项说明文档
@@ -92,8 +96,6 @@
 
 ## 四、功能模块与页面一览
 
-前端采用浅色极简分组导航布局，依据当前用户 RBAC 权限动态渲染菜单与路由：
-
 | 侧边栏分组 | 页面路由 | 功能说明 | 对应后端接口前缀 |
 | :--- | :--- | :--- | :--- |
 | **全局总览** | `/dashboard` | KPI 指标卡片、5 组 ECharts 图表、近期变更动态与快照抽屉 | `/api/v1/dashboard/*` |
@@ -105,11 +107,11 @@
 | **系统配置** | `/system/dictionaries` | 厂商/类型/角色/状态/协议字典维护，支持 Tag 颜色与 JSON 扩展元数据 | `/api/v1/dictionaries/*` |
 | **系统配置** | `/system/sites` | 物理机房/园区站点管理与关联设备删除保护 | `/api/v1/sites/*` |
 | **系统配置** | `/system/departments` | 多级部门组织架构管理与子部门/设备删除保护 | `/api/v1/departments/*` |
-| **安全审计** | `/system/audit-logs` | 全链路操作审计日志检索，展示 `Request-ID`、来源 IP 与脱敏参数 | `/api/v1/logs/operations` |
+| **安全审计** | `/system/audit-logs` | 全链路操作审计日志检索，展示 `Request-ID`、可信来源 IP 与脱敏参数 | `/api/v1/logs/operations` |
 
 ---
 
-## 五、快速启动指南
+## 五、本地开发快速启动
 
 ### 环境要求
 
@@ -131,7 +133,8 @@ pip install -r requirements.txt
 # 复制环境变量配置并填入安全的 JWT_SECRET_KEY 与 CREDENTIAL_ENCRYPTION_KEY
 copy .env.example .env
 
-# 初始化数据库（本地默认使用 SQLite: netops_dev.db，或执行 alembic upgrade head）
+# 首次初始化数据库（需通过环境变量提供至少 8 位管理员初始密码；如需演示设备可临时设 SEED_DEMO_DATA=true）
+$env:INIT_ADMIN_PASSWORD="YourStrongAdminPassword!2026"
 python scripts/init_db.py
 
 # 启动 FastAPI 开发服务器（务必在 backend/ 目录下运行）
@@ -148,26 +151,66 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
 ```powershell
 cd frontend
-
-# 安装依赖
 npm install
-
-# 启动 Vite 开发服务器（监听 5173 端口，自动代理 /api 与 /health 至 8000 端口）
 npm run dev
 ```
 
-### 3. 访问地址与默认账号
-
-* **前端 Web 系统**：浏览器打开 `localhost:5173`（或 `127.0.0.1:5173`）
-* **后端 Swagger 文档**：浏览器打开 `127.0.0.1:8000/docs`（生产模式 `APP_ENV=production` 自动关闭）
-* **后端健康检查**：`GET 127.0.0.1:8000/health`
-* **默认超级管理员账号**：
-  * 用户名：`admin`
-  * 密码：`Admin@NetOps2026!`（由 `backend/.env` 中 `INIT_ADMIN_PASSWORD` 控制，登录需输入图形验证码；首次登录后建议通过侧边栏底部「个人中心」修改密码）
+* **前端地址**：浏览器访问 `localhost:5173`（Vite 自动代理 `/api` 与 `/health` 至 `8000` 端口）
+* **后端文档**：浏览器访问 `127.0.0.1:8000/docs`（生产模式 `APP_ENV=production` 自动关闭）
+* **首次登录**：使用 `admin` 与初始化时设置的 `INIT_ADMIN_PASSWORD` 登录（需输入图形验证码），首次登录后系统将强制弹出改密窗口。
 
 ---
 
-## 六、默认角色与权限体系
+## 六、Docker Compose 生产环境部署
+
+项目根目录已提供完整的生产容器编排文件 `docker-compose.yml`（包含 **PostgreSQL 16 + Redis 7 + FastAPI 4 Workers + Nginx**），数据库、Redis 与后端 API 均运行在内部隔离网段 `172.28.0.0/16`，不向宿主机直接暴露端口。
+
+### 1. 准备生产环境变量
+
+```bash
+cp .env.prod.example .env.prod
+```
+
+编辑 `.env.prod`，务必替换全部 `CHANGE_ME` 占位符，并按实际域名配置：
+* `POSTGRES_PASSWORD` / `REDIS_PASSWORD`：高强度随机密码
+* `JWT_SECRET_KEY`：至少 32 位随机 Hex 字符串
+* `CREDENTIAL_ENCRYPTION_KEY`：合法 Fernet 密钥
+* `CORS_ORIGINS`：实际前端 HTTPS 域名白名单，如 `["https://netops.yourcompany.com"]`
+* `TRUSTED_PROXIES`：默认已包含 Compose 内部网段 `172.28.0.0/16`；若前端 Nginx 之前还有企业负载均衡/HTTPS 网关，请同步加入上游网关网段并调整 `frontend/nginx.conf` 中的 `X-Forwarded-For` 策略
+
+### 2. 构建并启动服务
+
+```bash
+docker compose --env-file .env.prod up -d --build
+```
+
+后端容器启动时会自动执行 `alembic upgrade head` 完成全部 14 张表的创建或增量迁移，并在 `/health` 健康检查通过后由 Nginx 对外提供服务。
+
+### 3. 首次初始化超级管理员与基础字典
+
+仅在首次空库部署时执行一次（密码通过一次性环境变量传入，不写入 `.env.prod`）：
+
+```bash
+docker compose --env-file .env.prod exec \
+  -e INIT_ADMIN_PASSWORD='YourStrongProdPassword!2026' \
+  backend python scripts/init_db.py
+```
+
+* 生产环境下脚本强制关闭演示数据（不创建演示设备与演示凭据），且重复执行不会重置已有管理员密码。
+* 首次登录 Web 端后，系统会自动弹出不可跳过的「修改初始密码」窗口。
+
+### 4. 查看运行状态与健康检查
+
+```bash
+docker compose --env-file .env.prod ps
+curl -i localhost/health
+```
+
+> **HTTPS 说明**：生产环境建议在 `frontend` 容器前置企业级 TLS 终结网关（或为 `nginx.conf` 挂载 SSL 证书并监听 `443`），以配合 `COOKIE_SECURE=true` 安全下发 `HttpOnly` Refresh Cookie。
+
+---
+
+## 七、默认角色与权限体系
 
 系统内置 4 大角色与 14 项细粒度权限：
 
@@ -176,22 +219,20 @@ npm run dev
 | `super_admin` | 超级管理员 | 系统全量权限（内置保护，自动放行） |
 | `network_admin` | 网络管理员 | 仪表盘、设备增删改查、Excel 导入导出、**管理全部导入任务 (`import:manage_all`)**、加密凭据、字典/站点/部门管理、日志审计 |
 | `network_operator` | 网络运维人员 | 仪表盘、设备查询/编辑/导出、日志查看 |
-| `normal_user` | 普通用户 | 仅仪表盘与设备台账只读查询 |
+| `normal_user` | 普通用户 | 仅仪表盘与设备资产只读查询 |
 
 ---
 
-## 七、测试与生产构建
+## 八、测试与构建验证
 
 ### 后端自动化测试
-
-测试套件基于独立内存 SQLite 运行，不会影响本地开发库：
 
 ```powershell
 cd backend
 pytest app/tests -v
 ```
 
-当前覆盖 5 个测试模块共 **21 项自动化用例**（健康检查、图形验证码防重放、Refresh Token 轮换与家族吊销、HttpOnly Cookie + CSRF + 安全响应头、JWT `iss`/`aud` 强校验、账号/IP 双维度登录限流、RBAC 越权、设备 CRUD 与数据库级原子乐观锁/唯一性冲突/主数据与字典校验、导入任务隔离与 `import:manage_all`、导入原子抢占与暂存过期清理、ZIP 炸弹与分块大小拦截、游标流式导出与公式注入防护、Fernet 凭据加密脱敏）。
+当前覆盖 6 个测试模块共 **28 项自动化用例**，涵盖双 Token HttpOnly Cookie 认证（响应体零泄露）、Refresh Token 并发原子轮换与事务回滚、JWT `iss`/`aud` 强校验、Redis Fail-Closed 与多 Worker 限流、生产 CORS 白名单、可信代理 XFF 解析、生产初始化无默认口令与演示数据隔离、数据库原子乐观锁与主数据校验、Excel 导入任务隔离/过期原子抢占/并发抢占/ZIP 防护与游标流式导出、以及 Fernet 凭据脱敏。
 
 ### 前端类型检查与生产构建
 
@@ -200,19 +241,3 @@ cd frontend
 npm run typecheck
 npm run build
 ```
-
-生产构建产物输出至 `frontend/dist/`，已配置按 `react-vendor` / `antd-vendor` / `query-vendor` / `chart-vendor` 与路由级懒加载拆包。
-
----
-
-## 八、生产环境部署建议
-
-1. **数据库切换至 PostgreSQL 16**：在 `backend/.env` 中配置 `DATABASE_URL=postgresql+psycopg://...`，直接执行已提交的正式 Alembic 迁移脚本初始化全部 14 张表与种子数据：
-   ```bash
-   cd backend
-   alembic upgrade head
-   python scripts/init_db.py
-   ```
-2. **多 Worker 部署启用 Redis**：若以 `uvicorn app.main:app --workers 4` 等多进程模式部署，务必在 `backend/.env` 中配置 `REDIS_URL=redis://...`，以确保图形验证码与账号/IP 登录频率限制跨进程共享。
-3. **前后端反向代理与 HTTPS**：使用 Nginx 托管 `frontend/dist/` 静态资源并开启 HTTPS，配置 `client_max_body_size 12m;` 前置限制上传体积，配置 `try_files $uri $uri/ /index.html;` 支持前端 SPA 路由，并将 `/api/` 与 `/health` 反向代理至后端进程。
-4. **密钥与运行模式**：生产环境务必设置 `APP_ENV=production`（自动开启 `COOKIE_SECURE=true` 并关闭 `/docs`），妥善保管 `JWT_SECRET_KEY` 与 `CREDENTIAL_ENCRYPTION_KEY`。

@@ -81,7 +81,7 @@ def test_login_refresh_me_and_change_password(client: TestClient) -> None:
     assert bad_resp.status_code == 401
     assert bad_resp.json()["code"] == 40100
 
-    # 2. 正常登录并获取双 Token
+    # 2. 正常登录并获取 Access Token（Refresh Token 仅通过 HttpOnly Cookie 下发，不出现在 JSON 体）
     cid2, ccode2 = fetch_valid_captcha(client)
     login_resp = client.post(
         "/api/v1/auth/login",
@@ -95,19 +95,27 @@ def test_login_refresh_me_and_change_password(client: TestClient) -> None:
     assert login_resp.status_code == 200
     token_data = login_resp.json()["data"]
     assert token_data["access_token"]
-    assert token_data["refresh_token"]
+    assert "refresh_token" not in token_data
+    refresh_cookie = login_resp.cookies.get(settings.REFRESH_COOKIE_NAME)
+    csrf_cookie = login_resp.cookies.get(settings.CSRF_COOKIE_NAME)
+    assert refresh_cookie
+    assert csrf_cookie
     headers = {"Authorization": f"Bearer {token_data['access_token']}"}
 
-    # 3. 使用 Refresh Token 换取新 Token
+    # 3. 使用 HttpOnly Cookie + CSRF Header 换取新 Access Token（响应体同样不含 refresh_token）
     refresh_resp = client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": token_data["refresh_token"]}
+        "/api/v1/auth/refresh",
+        json={},
+        headers={settings.CSRF_HEADER_NAME: csrf_cookie},
     )
     assert refresh_resp.status_code == 200
-    assert refresh_resp.json()["data"]["access_token"]
+    refresh_data = refresh_resp.json()["data"]
+    assert refresh_data["access_token"]
+    assert "refresh_token" not in refresh_data
 
     # 4. 不能使用 Refresh Token 直接访问受保护接口
     bad_type_resp = client.get(
-        "/api/v1/auth/me", headers={"Authorization": f"Bearer {token_data['refresh_token']}"}
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {refresh_cookie}"}
     )
     assert bad_type_resp.status_code == 401
 
@@ -244,7 +252,7 @@ def test_user_and_role_management_and_audit_logs(client: TestClient) -> None:
 
 
 def test_refresh_token_rotation_reuse_detection_and_logout_revocation(client: TestClient) -> None:
-    # 1. 正常登录获取初始双 Token (RT1)
+    # 1. 正常登录获取初始会话（RT1 仅存在于 HttpOnly Cookie 中）
     cid, ccode = fetch_valid_captcha(client)
     login_resp = client.post(
         "/api/v1/auth/login",
@@ -257,13 +265,16 @@ def test_refresh_token_rotation_reuse_detection_and_logout_revocation(client: Te
         headers={"User-Agent": "PytestBrowser/1.0"},
     )
     assert login_resp.status_code == 200
-    rt1 = login_resp.json()["data"]["refresh_token"]
+    assert "refresh_token" not in login_resp.json()["data"]
+    rt1 = login_resp.cookies.get(settings.REFRESH_COOKIE_NAME)
+    assert rt1
 
-    # 2. 使用 RT1 轮换获取 RT2
+    # 2. 使用 RT1 轮换获取 RT2（响应体不暴露 refresh_token）
     r1 = client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
     assert r1.status_code == 200
-    rt2 = r1.json()["data"]["refresh_token"]
-    assert rt2 != rt1
+    assert "refresh_token" not in r1.json()["data"]
+    rt2 = r1.cookies.get(settings.REFRESH_COOKIE_NAME)
+    assert rt2 and rt2 != rt1
 
     # 3. 故意重放已使用过的 RT1 -> 应被拦截(401)并级联吊销整个会话家族（连带 RT2 一起失效）
     replay = client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
@@ -286,7 +297,8 @@ def test_refresh_token_rotation_reuse_detection_and_logout_revocation(client: Te
     )
     assert login2.status_code == 200
     at3 = login2.json()["data"]["access_token"]
-    rt3 = login2.json()["data"]["refresh_token"]
+    rt3 = login2.cookies.get(settings.REFRESH_COOKIE_NAME)
+    assert rt3
 
     logout_resp = client.post(
         "/api/v1/auth/logout",
@@ -389,7 +401,9 @@ def test_redis_captcha_backend_ttl_and_one_time_consumption() -> None:
     assert store_worker_b.verify(captcha_id, code) is False
 
 
-def test_login_rate_limiting_account_and_ip(client: TestClient) -> None:
+def test_login_rate_limiting_account_and_ip(client: TestClient, monkeypatch) -> None:
+    # 模拟 TestClient 作为受信任的反向代理以验证按 X-Forwarded-For 隔离不同来源 IP
+    monkeypatch.setattr(settings, "TRUSTED_PROXIES", ["testclient", "127.0.0.1/32"])
     # 1. 同一账号连续密码错误达到上限（默认 5 次）应触发 429 临时锁定
     for idx in range(settings.LOGIN_MAX_FAILED_ATTEMPTS_ACCOUNT):
         cid, ccode = fetch_valid_captcha(client)
