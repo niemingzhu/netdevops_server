@@ -1,0 +1,7 @@
+Value SERIAL_NUMBER ([A-Za-z0-9\-]+)
+
+Start
+  ^\s*ESN\s+of\s+slot\s+\d+\s*:\s*${SERIAL_NUMBER} -> Record
+  ^\s*ESN\s+of\s+device\s*:\s*${SERIAL_NUMBER} -> Record
+  ^\s*DEVICE_SERIAL_NUMBER\s*:\s*${SERIAL_NUMBER} -> Record
+  ^\s*BarCode\s*=\s*${SERIAL_NUMBER} -> Record

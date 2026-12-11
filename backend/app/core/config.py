@@ -92,6 +92,47 @@ class Settings(BaseSettings):
     IMPORT_STAGING_TTL_HOURS: int = Field(default=24, ge=1, le=168)
     EXCEL_EXPORT_BATCH_SIZE: int = Field(default=500, ge=50, le=5000)
 
+    # 采集与定时巡检配置
+    CELERY_BROKER_URL: str | None = Field(
+        default=None,
+        description="Celery Broker URL（默认复用 REDIS_URL）",
+    )
+    CELERY_RESULT_BACKEND: str | None = Field(
+        default=None,
+        description="Celery Result Backend URL（默认复用 REDIS_URL）",
+    )
+    CELERY_TASK_ALWAYS_EAGER: bool = Field(
+        default=False,
+        description="本地测试/无独立 Worker 时可设为 True 同步执行任务",
+    )
+    COLLECTION_DEFAULT_CONCURRENCY: int = Field(default=10, ge=1, le=100)
+    COLLECTION_MAX_CONCURRENCY: int = Field(default=50, ge=1, le=200)
+    COLLECTION_MAX_BATCH_DEVICES: int = Field(default=500, ge=1, le=5000)
+    COLLECTION_CONNECT_TIMEOUT: int = Field(default=10, ge=2, le=60)
+    COLLECTION_READ_TIMEOUT: int = Field(default=20, ge=5, le=120)
+    COLLECTION_DEVICE_TIMEOUT: int = Field(default=60, ge=10, le=300)
+    COLLECTION_TASK_SOFT_TIME_LIMIT: int = Field(default=300, ge=30, le=3600)
+    COLLECTION_TASK_TIME_LIMIT: int = Field(default=360, ge=60, le=3900)
+    COLLECTION_DEVICE_LOCK_TTL: int = Field(default=180, ge=30, le=900)
+    COLLECTION_DEFAULT_RETRIES: int = Field(default=1, ge=0, le=5)
+    COLLECTION_METRIC_RETENTION_DAYS: int = Field(default=90, ge=7, le=730)
+    COLLECTION_ALLOW_OVERWRITE_MANUAL_ASSET: bool = Field(
+        default=False,
+        description="是否允许自动采集覆盖人工确认(manual)的设备型号/序列号/硬件版本",
+    )
+    COLLECTION_CPU_WARN_THRESHOLD: float = Field(default=60.0, ge=1.0, le=99.0)
+    COLLECTION_CPU_CRITICAL_THRESHOLD: float = Field(default=80.0, ge=1.0, le=100.0)
+    COLLECTION_MEM_WARN_THRESHOLD: float = Field(default=60.0, ge=1.0, le=99.0)
+    COLLECTION_MEM_CRITICAL_THRESHOLD: float = Field(default=80.0, ge=1.0, le=100.0)
+
+    @property
+    def effective_celery_broker(self) -> str:
+        return self.CELERY_BROKER_URL or self.REDIS_URL or "memory://"
+
+    @property
+    def effective_celery_backend(self) -> str:
+        return self.CELERY_RESULT_BACKEND or self.REDIS_URL or "cache+memory://"
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_DIR: str = "logs"

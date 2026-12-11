@@ -1,0 +1,7 @@
+Value TOTAL (\d+)
+Value USED (\d+)
+Value FREE (\d+)
+
+Start
+  ^Processor\s+Pool\s+Total:\s+${TOTAL}\s+Used:\s+${USED}\s+Free:\s+${FREE} -> Record
+  ^\s*Processor\s+\S+\s+${TOTAL}\s+${USED}\s+${FREE} -> Record

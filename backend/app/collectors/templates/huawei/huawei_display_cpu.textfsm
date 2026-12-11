@@ -1,0 +1,6 @@
+Value CPU_USAGE (\d+(?:\.\d+)?)
+
+Start
+  ^\s*CPU\s+Usage\s*:\s*${CPU_USAGE}% -> Record
+  ^\s*CPU\s+usage\s+for\s+five\s+seconds\s*:\s*${CPU_USAGE}% -> Record
+  ^\s*Control\s+Plane\s*:\s*${CPU_USAGE}% -> Record

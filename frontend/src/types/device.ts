@@ -19,9 +19,17 @@ export interface NetworkDevice {
   management_protocol: string;
   management_port: number;
   automation_platform: string | null;
+  collection_method?: string;
   credential_id: number | null;
   status: string;
   online_status: string;
+  cpu_usage: number | null;
+  memory_usage: number | null;
+  last_collection_at: string | null;
+  last_seen_at: string | null;
+  collection_status: 'success' | 'failed' | 'partial' | 'never';
+  collection_error: string | null;
+  field_sources?: Record<string, string>;
   purchase_date: string | null;
   warranty_expiry_date: string | null;
   responsible_person: string | null;
@@ -54,6 +62,7 @@ export interface NetworkDeviceCreate {
   management_protocol?: string;
   management_port?: number;
   automation_platform?: string | null;
+  collection_method?: string;
   credential_id?: number | null;
   status?: string;
   online_status?: string;

@@ -1,0 +1,9 @@
+Value CPU_5SEC (\d+(?:\.\d+)?)
+Value CPU_1MIN (\d+(?:\.\d+)?)
+Value CPU_5MIN (\d+(?:\.\d+)?)
+
+Start
+  ^CPU\s+utilization\s+in\s+five\s+seconds:\s*${CPU_5SEC}%
+  ^CPU\s+utilization\s+in\s+one\s+minute:\s*${CPU_1MIN}%
+  ^CPU\s+utilization\s+in\s+five\s+minutes:\s*${CPU_5MIN}% -> Record
+  ^CPU\s+utilization\s+for\s+five\s+seconds:\s*${CPU_5SEC}%.*one\s+minute:\s*${CPU_1MIN}%.*five\s+minutes:\s*${CPU_5MIN}% -> Record

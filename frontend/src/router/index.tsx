@@ -9,6 +9,7 @@ const DashboardPage = lazy(() => import('@/pages/dashboard'));
 const DevicesPage = lazy(() => import('@/pages/assets/devices'));
 const CredentialsPage = lazy(() => import('@/pages/assets/credentials'));
 const AssetChangeHistoryPage = lazy(() => import('@/pages/assets/change-history'));
+const DeviceCollectionPage = lazy(() => import('@/pages/operations/device-collection'));
 const UsersPage = lazy(() => import('@/pages/system/users'));
 const RolesPage = lazy(() => import('@/pages/system/roles'));
 const DictionariesPage = lazy(() => import('@/pages/system/dictionaries'));
@@ -82,6 +83,14 @@ export const router = createBrowserRouter([
         element: (
           <RouteGuard permission="log:read">
             {withSuspense(<AssetChangeHistoryPage />)}
+          </RouteGuard>
+        ),
+      },
+      {
+        path: 'operations/device-collection',
+        element: (
+          <RouteGuard permission="device_collection:read">
+            {withSuspense(<DeviceCollectionPage />)}
           </RouteGuard>
         ),
       },

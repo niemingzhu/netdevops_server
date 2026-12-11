@@ -1,0 +1,9 @@
+Value MEMORY_USAGE (\d+(?:\.\d+)?)
+Value TOTAL_KB (\d+)
+Value USED_KB (\d+)
+Value FREE_KB (\d+)
+
+Start
+  ^System\s+Memory\s*:\s*${TOTAL_KB}KB\s+total,\s*${USED_KB}KB\s+used,\s*${FREE_KB}KB\s+free,\s*${MEMORY_USAGE}%\s+used -> Record
+  ^Memory\s+utilization\s*:\s*${MEMORY_USAGE}% -> Record
+  ^System\s+memory\s+total:\s*${TOTAL_KB}.*used:\s*${USED_KB} -> Record

@@ -7,6 +7,7 @@ from app.api.v1 import (
     credentials,
     dashboard,
     departments,
+    device_collection,
     devices,
     dictionaries,
     import_export,
@@ -20,6 +21,7 @@ api_router = APIRouter()
 api_router.include_router(auth.router)
 api_router.include_router(dashboard.router)
 api_router.include_router(devices.router)
+api_router.include_router(device_collection.router)
 api_router.include_router(import_export.router)
 api_router.include_router(dictionaries.router)
 api_router.include_router(sites.router)

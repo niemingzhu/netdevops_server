@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, BigIntPK, JSONType, SoftDeleteMixin, TimestampMixin
@@ -17,6 +17,8 @@ class NetworkDevice(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "network_devices"
     __table_args__ = (
         CheckConstraint("management_port >= 1 AND management_port <= 65535", name="mgmt_port_range"),
+        CheckConstraint("cpu_usage IS NULL OR (cpu_usage >= 0 AND cpu_usage <= 100)", name="cpu_usage_range"),
+        CheckConstraint("memory_usage IS NULL OR (memory_usage >= 0 AND memory_usage <= 100)", name="memory_usage_range"),
         Index(
             "uq_network_devices_hostname_active",
             "hostname",
@@ -81,6 +83,39 @@ class NetworkDevice(Base, TimestampMixin, SoftDeleteMixin):
     )
     online_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="unknown", server_default="unknown", index=True
+    )
+    cpu_usage: Mapped[float | None] = mapped_column(Float, nullable=True, comment="CPU 使用率百分比 (0-100)")
+    memory_usage: Mapped[float | None] = mapped_column(Float, nullable=True, comment="内存使用率百分比 (0-100)")
+    last_collection_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True, comment="最近一次成功采集时间"
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="最近一次确认在线时间"
+    )
+    collection_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="never",
+        server_default="never",
+        index=True,
+        comment="最近采集状态: success/failed/partial/never",
+    )
+    collection_error: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="最近采集失败原因"
+    )
+    collection_method: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="auto",
+        server_default="auto",
+        comment="采集协议偏好: auto/netmiko_textfsm/snmp_v2c/snmp_v3",
+    )
+    field_sources: Mapped[dict[str, str]] = mapped_column(
+        JSONType,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+        comment="资产字段来源标识 (manual/auto)",
     )
     purchase_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     warranty_expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)

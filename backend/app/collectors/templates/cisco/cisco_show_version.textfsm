@@ -1,0 +1,13 @@
+Value SOFTWARE_VERSION ([^\s,]+)
+Value MODEL (\S+)
+Value SERIAL_NUMBER ([A-Za-z0-9\-]+)
+Value HARDWARE_VERSION (\S+)
+
+Start
+  ^Cisco\s+IOS(?:\s+XE)?\s+Software,.*Version\s+${SOFTWARE_VERSION},
+  ^[Cc]isco\s+${MODEL}\s+\(
+  ^Model\s+[Nn]umber\s*:\s*${MODEL}
+  ^Processor\s+board\s+ID\s+${SERIAL_NUMBER}
+  ^System\s+[Ss]erial\s+[Nn]umber\s*:\s*${SERIAL_NUMBER}
+  ^Hardware\s+version\s*:\s*${HARDWARE_VERSION}
+

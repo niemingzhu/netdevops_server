@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -10,6 +11,7 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Progress,
   Row,
   Select,
   Space,
@@ -31,12 +33,16 @@ import {
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
+  SyncOutlined,
+  ThunderboltOutlined,
   UpOutlined,
 } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
+import { deviceCollectionApi } from '@/api/deviceCollection';
 import { devicesApi, importExportApi } from '@/api/devices';
 import { PermissionButton } from '@/components/AuthGuard/PermissionButton';
 import { ExcelImportModal } from '@/components/ExcelImportModal/ExcelImportModal';
+import { MetricProgress } from '@/components/MetricProgress/MetricProgress';
 import { useDict } from '@/hooks/useDict';
 import { usePermission } from '@/hooks/usePermission';
 import { DeviceDetailDrawer } from '@/pages/assets/devices/DeviceDetailDrawer';
@@ -87,11 +93,51 @@ export default function DevicesPage() {
   const [detailDevice, setDetailDevice] = useState<NetworkDevice | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [activeJobId, setActiveJobId] = useState<number | null>(null);
 
   const devicesQuery = useQuery({
     queryKey: ['devices', queryParams],
     queryFn: () => devicesApi.list(queryParams),
     placeholderData: (prev) => prev,
+  });
+
+  const activeJobQuery = useQuery({
+    queryKey: ['device-collection', 'job', activeJobId],
+    queryFn: () => deviceCollectionApi.getJob(activeJobId!),
+    enabled: Boolean(activeJobId),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      if (!st || st === 'pending' || st === 'running') {
+        return 2500;
+      }
+      return false;
+    },
+  });
+
+  const singleCollectMutation = useMutation({
+    mutationFn: (deviceId: number) => deviceCollectionApi.runSingle(deviceId, { collection_method: 'auto' }),
+    onSuccess: (job) => {
+      setActiveJobId(job.id);
+      message.success(`已提交采集任务 ${job.task_id}`);
+    },
+  });
+
+  const batchCollectMutation = useMutation({
+    mutationFn: (ids: number[]) =>
+      deviceCollectionApi.runBatch({ device_ids: ids, collection_method: 'auto' }),
+    onSuccess: (job) => {
+      setActiveJobId(job.id);
+      setSelectedRowKeys([]);
+      message.success(`已提交批量采集任务 ${job.task_id}（共 ${job.total_count} 台）`);
+    },
+  });
+
+  const allCollectMutation = useMutation({
+    mutationFn: () => deviceCollectionApi.runAll({ collection_method: 'auto' }),
+    onSuccess: (job) => {
+      setActiveJobId(job.id);
+      message.success(`已提交全量采集任务 ${job.task_id}（共 ${job.total_count} 台）`);
+    },
   });
 
   const invalidateDevices = () => {
@@ -288,9 +334,27 @@ export default function DevicesPage() {
       title: '在线状态',
       dataIndex: 'online_status',
       sorter: true,
-      width: 95,
+      width: 90,
       render: (val: string) => (
         <Tag color={onlineDict.colorMap[val]}>{onlineDict.labelMap[val] || val}</Tag>
+      ),
+    },
+    {
+      title: 'CPU 使用率',
+      dataIndex: 'cpu_usage',
+      sorter: true,
+      width: 122,
+      render: (val: number | null, record) => (
+        <MetricProgress value={val} lastCollectionAt={record.last_collection_at} label="CPU 使用率" />
+      ),
+    },
+    {
+      title: '内存使用率',
+      dataIndex: 'memory_usage',
+      sorter: true,
+      width: 122,
+      render: (val: number | null, record) => (
+        <MetricProgress value={val} lastCollectionAt={record.last_collection_at} label="内存使用率" />
       ),
     },
     {
@@ -312,7 +376,7 @@ export default function DevicesPage() {
       title: '操作',
       key: 'actions',
       fixed: 'right',
-      width: 196,
+      width: 248,
       render: (_, record) => (
         <Space size={4}>
           <Button
@@ -323,6 +387,19 @@ export default function DevicesPage() {
           >
             详情
           </Button>
+          {hasPermission('device_collection:run') && (
+            <Button
+              type="link"
+              size="small"
+              icon={<ThunderboltOutlined />}
+              loading={
+                singleCollectMutation.isPending && singleCollectMutation.variables === record.id
+              }
+              onClick={() => singleCollectMutation.mutate(record.id)}
+            >
+              采集
+            </Button>
+          )}
           {hasPermission('device:update') && (
             <Button
               type="link"
@@ -504,6 +581,35 @@ export default function DevicesPage() {
             )}
 
             <PermissionButton
+              permission="device_collection:run"
+              icon={<ThunderboltOutlined />}
+              disabled={selectedRowKeys.length === 0}
+              loading={batchCollectMutation.isPending}
+              onClick={() =>
+                batchCollectMutation.mutate(selectedRowKeys.map((k) => Number(k)))
+              }
+            >
+              批量采集
+            </PermissionButton>
+
+            <PermissionButton
+              permission="device_collection:run"
+              icon={<SyncOutlined />}
+              loading={allCollectMutation.isPending}
+              onClick={() => {
+                Modal.confirm({
+                  title: '确认触发全量活跃设备异步采集？',
+                  content: '采集任务将在后台 Celery Worker 中异步执行，不会阻塞当前页面操作。',
+                  okText: '立即采集',
+                  cancelText: '取消',
+                  onOk: () => allCollectMutation.mutateAsync(),
+                });
+              }}
+            >
+              全量采集
+            </PermissionButton>
+
+            <PermissionButton
               permission="device:delete"
               danger
               icon={<DeleteOutlined />}
@@ -524,16 +630,83 @@ export default function DevicesPage() {
           </Space>
         }
       >
+        {activeJobQuery.data && (
+          <Alert
+            style={{ marginBottom: 12 }}
+            type={
+              activeJobQuery.data.status === 'success'
+                ? 'success'
+                : activeJobQuery.data.status === 'failed'
+                  ? 'error'
+                  : activeJobQuery.data.status === 'partial'
+                    ? 'warning'
+                    : 'info'
+            }
+            showIcon
+            closable={
+              activeJobQuery.data.status !== 'pending' && activeJobQuery.data.status !== 'running'
+            }
+            onClose={() => {
+              setActiveJobId(null);
+              invalidateDevices();
+            }}
+            message={
+              <Space wrap>
+                <span>
+                  采集任务 <strong>{activeJobQuery.data.task_id}</strong>（
+                  {activeJobQuery.data.status === 'pending'
+                    ? '等待执行'
+                    : activeJobQuery.data.status === 'running'
+                      ? '正在执行'
+                      : activeJobQuery.data.status === 'success'
+                        ? '已完成'
+                        : activeJobQuery.data.status === 'partial'
+                          ? '部分失败'
+                          : activeJobQuery.data.status === 'cancelled'
+                            ? '已取消'
+                            : '执行失败'}
+                  ）
+                </span>
+                <span>
+                  已完成 {activeJobQuery.data.success_count + activeJobQuery.data.failed_count} /{' '}
+                  {activeJobQuery.data.total_count} 台（成功 {activeJobQuery.data.success_count}，失败{' '}
+                  {activeJobQuery.data.failed_count}）
+                </span>
+                {(activeJobQuery.data.status === 'success' ||
+                  activeJobQuery.data.status === 'partial' ||
+                  activeJobQuery.data.status === 'failed') && (
+                  <Button size="small" type="link" onClick={() => invalidateDevices()}>
+                    刷新台账数据
+                  </Button>
+                )}
+              </Space>
+            }
+            description={
+              <Progress
+                percent={Math.round(activeJobQuery.data.progress)}
+                size="small"
+                status={
+                  activeJobQuery.data.status === 'failed'
+                    ? 'exception'
+                    : activeJobQuery.data.status === 'success'
+                      ? 'success'
+                      : 'active'
+                }
+              />
+            }
+          />
+        )}
+
         <Table<NetworkDevice>
           rowKey="id"
           size="middle"
           loading={devicesQuery.isLoading || devicesQuery.isFetching}
           columns={columns}
           dataSource={dataSource}
-          scroll={{ x: 1650 }}
+          scroll={{ x: 1920 }}
           onChange={handleTableChange}
           rowSelection={
-            hasPermission('device:delete')
+            hasPermission('device:delete') || hasPermission('device_collection:run')
               ? {
                   selectedRowKeys,
                   onChange: setSelectedRowKeys,

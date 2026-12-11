@@ -1,0 +1,13 @@
+Value SOFTWARE_VERSION (\S+)
+Value MODEL (\S+)
+Value HARDWARE_VERSION (\S+)
+
+Start
+  ^VRP\s+\(R\)\s+software,\s+Version\s+.*?\((?:.*?)\s+${SOFTWARE_VERSION}\)
+  ^Huawei\s+Versatile\s+Routing\s+Platform\s+Software
+  ^(?:HUAWEI|Quidway)\s+${MODEL}\s+.*?uptime
+  ^\s*${MODEL}\s+uptime\s+is
+  ^\s*Hardware\s+Version\s+is\s+${HARDWARE_VERSION} -> Record
+  ^\s*PCB\s+Version\s*:\s*${HARDWARE_VERSION} -> Record
+
+EOF

@@ -1,0 +1,12 @@
+Value TOTAL_KB (\d+)
+Value USED_KB (\d+)
+Value FREE_KB (\d+)
+Value FREE_RATIO (\d+(?:\.\d+)?)
+Value USED_RATIO (\d+(?:\.\d+)?)
+
+Start
+  ^\s*Mem:\s+${TOTAL_KB}\s+${USED_KB}\s+${FREE_KB}.*?${FREE_RATIO}% -> Record
+  ^\s*System\s+Total\s+Memory\(bytes\):\s*${TOTAL_KB}
+  ^\s*Total\s+Used\s+Memory\(bytes\):\s*${USED_KB}
+  ^\s*Used\s+Rate:\s*${USED_RATIO}% -> Record
+  ^\s*Memory\s+utilization\s*:\s*${USED_RATIO}% -> Record

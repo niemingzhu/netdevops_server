@@ -8,6 +8,7 @@ import {
   EnvironmentOutlined,
   HistoryOutlined,
   KeyOutlined,
+  RadarChartOutlined,
   SafetyCertificateOutlined,
   TeamOutlined,
 } from '@ant-design/icons';
@@ -57,6 +58,12 @@ export const APP_MENU_ITEMS: AppMenuItem[] = [
         label: '资产变更记录',
         icon: <HistoryOutlined />,
         permission: 'log:read',
+      },
+      {
+        key: '/operations/device-collection',
+        label: '自动采集与巡检',
+        icon: <RadarChartOutlined />,
+        permission: 'device_collection:read',
       },
     ],
   },

@@ -228,6 +228,12 @@ class DeviceService:
         )
 
         device = NetworkDevice(**data)
+        manual_sources = {
+            f: "manual"
+            for f in ("model", "software_version", "serial_number", "hardware_version")
+            if data.get(f)
+        }
+        device.field_sources = manual_sources
         try:
             self.repo.create(device)
             after_snapshot = _snapshot_device(device)
@@ -306,6 +312,21 @@ class DeviceService:
 
         if not atomic_values:
             return device
+
+        # 人工修改资产核心字段时标记来源为 manual，避免自动采集意外覆盖人工确认值
+        manual_tracked = [
+            f
+            for f in ("model", "software_version", "serial_number", "hardware_version")
+            if f in atomic_values
+        ]
+        if manual_tracked:
+            merged_sources = dict(device.field_sources or {})
+            for f in manual_tracked:
+                if atomic_values[f]:
+                    merged_sources[f] = "manual"
+                else:
+                    merged_sources.pop(f, None)
+            atomic_values["field_sources"] = merged_sources
 
         change_type = "STATUS" if set(changed_fields).issubset({"status", "online_status"}) else "UPDATE"
         new_hostname = atomic_values.get("hostname", device.hostname)

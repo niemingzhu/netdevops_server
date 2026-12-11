@@ -1,0 +1,8 @@
+Value MEMORY_USAGE (\d+(?:\.\d+)?)
+Value TOTAL_MEM (\d+)
+Value USED_MEM (\d+)
+
+Start
+  ^\s*Memory\s+Using\s+Percentage\s+Is\s*:\s*${MEMORY_USAGE}% -> Record
+  ^\s*System\s+Total\s+Memory\s+Is\s*:\s*${TOTAL_MEM}\s*(?:bytes|KB|MB)?
+  ^\s*Total\s+Memory\s+Used\s+Is\s*:\s*${USED_MEM}\s*(?:bytes|KB|MB)? -> Record

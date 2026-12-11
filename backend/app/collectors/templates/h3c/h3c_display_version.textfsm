@@ -1,0 +1,11 @@
+Value SOFTWARE_VERSION ([^\r\n,]+)
+Value MODEL (\S+)
+Value HARDWARE_VERSION (\S+)
+
+Start
+  ^H3C\s+Comware\s+Software,\s+Version\s+${SOFTWARE_VERSION}
+  ^Comware\s+Software,\s+Version\s+${SOFTWARE_VERSION}
+  ^H3C\s+${MODEL}\s+uptime\s+is
+  ^\s*Hardware\s+Version\s+is\s+${HARDWARE_VERSION} -> Record
+
+EOF

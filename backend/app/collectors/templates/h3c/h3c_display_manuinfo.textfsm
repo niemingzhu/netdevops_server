@@ -1,0 +1,6 @@
+Value SERIAL_NUMBER ([A-Za-z0-9\-]+)
+Value MODEL (\S+)
+
+Start
+  ^\s*DEVICE_NAME\s*:\s*${MODEL}
+  ^\s*DEVICE_SERIAL_NUMBER\s*:\s*${SERIAL_NUMBER} -> Record

@@ -30,6 +30,7 @@ class NetworkDeviceBase(BaseModel):
     management_protocol: str = Field(default="SSH", max_length=32, description="管理协议")
     management_port: int = Field(default=22, ge=1, le=65535, description="管理端口")
     automation_platform: str | None = Field(default=None, max_length=32, description="自动化平台驱动")
+    collection_method: str = Field(default="auto", max_length=32, description="采集方式: auto/netmiko_textfsm/snmp_v2c/snmp_v3")
     credential_id: int | None = Field(default=None, description="关联加密凭据 ID")
 
     status: str = Field(default="in_use", max_length=32, description="资产状态")
@@ -99,6 +100,7 @@ class NetworkDeviceUpdate(BaseModel):
     management_protocol: str | None = Field(default=None, max_length=32)
     management_port: int | None = Field(default=None, ge=1, le=65535)
     automation_platform: str | None = Field(default=None, max_length=32)
+    collection_method: str | None = Field(default=None, max_length=32)
     credential_id: int | None = None
 
     status: str | None = Field(default=None, max_length=32)
@@ -142,6 +144,13 @@ class NetworkDeviceResponse(NetworkDeviceBase):
 
     id: int
     version: int
+    cpu_usage: float | None = None
+    memory_usage: float | None = None
+    last_collection_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    collection_status: str = "never"
+    collection_error: str | None = None
+    field_sources: dict[str, str] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 

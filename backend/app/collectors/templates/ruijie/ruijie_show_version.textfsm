@@ -1,0 +1,12 @@
+Value MODEL (\S+)
+Value HARDWARE_VERSION (\S+)
+Value SOFTWARE_VERSION ([^\r\n,]+)
+Value SERIAL_NUMBER ([A-Za-z0-9\-]+)
+
+Start
+  ^System\s+description\s*:\s*Ruijie\s+.*?\(${MODEL}\)
+  ^System\s+hardware\s+version\s*:\s*${HARDWARE_VERSION}
+  ^System\s+version\s*:\s*${SOFTWARE_VERSION}
+  ^System\s+serial\s+number\s*:\s*${SERIAL_NUMBER} -> Record
+
+EOF

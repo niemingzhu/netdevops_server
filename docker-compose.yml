@@ -81,6 +81,84 @@ services:
     networks:
       - netops_internal
 
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: netops-celery-worker
+    restart: unless-stopped
+    command: >
+      celery -A app.tasks.celery_app:celery_app worker
+      --loglevel=${LOG_LEVEL:-INFO}
+      --concurrency=${CELERY_WORKER_CONCURRENCY:-4}
+      --prefetch-multiplier=1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      TZ: Asia/Shanghai
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-netops}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-netops_assets}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?CREDENTIAL_ENCRYPTION_KEY is required}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      SEED_DEMO_DATA: "false"
+      COLLECTION_DEFAULT_CONCURRENCY: ${COLLECTION_DEFAULT_CONCURRENCY:-10}
+      COLLECTION_MAX_CONCURRENCY: ${COLLECTION_MAX_CONCURRENCY:-50}
+      COLLECTION_DEVICE_TIMEOUT: ${COLLECTION_DEVICE_TIMEOUT:-60}
+      COLLECTION_METRIC_RETENTION_DAYS: ${COLLECTION_METRIC_RETENTION_DAYS:-90}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - backend_logs:/app/logs
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.tasks.celery_app:celery_app inspect ping --timeout 5 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 25s
+    networks:
+      - netops_internal
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: netops-celery-beat
+    restart: unless-stopped
+    # 生产环境仅运行单实例 Beat，定时扫描 PostgreSQL device_collection_schedules 表并派发任务
+    command: >
+      celery -A app.tasks.celery_app:celery_app beat
+      --loglevel=${LOG_LEVEL:-INFO}
+      --schedule=/tmp/celerybeat-schedule
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      TZ: Asia/Shanghai
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-netops}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-netops_assets}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?CREDENTIAL_ENCRYPTION_KEY is required}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      SEED_DEMO_DATA: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - backend_logs:/app/logs
+    networks:
+      - netops_internal
+
   frontend:
     build:
       context: ./frontend
