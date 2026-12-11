@@ -37,6 +37,7 @@ frontend/
     │   ├── auth.ts                   # 图形验证码、登录、登出（撤销服务端 Cookie 会话）、个人信息、修改密码接口
     │   ├── dashboard.ts              # 仪表盘概览、多维图表与近期变更接口
     │   ├── devices.ts                # 设备 CRUD、批量删除、Excel 模板/预检/确认/任务查询/错误报告/导出、下拉主数据
+    │   ├── deviceCollection.ts       # 自动采集概览、单台/批量/全量采集、任务与明细查询、历史指标曲线、定时策略 API
     │   ├── credentials.ts            # 加密凭据模板 CRUD 接口
     │   ├── logs.ts                   # 资产变更日志与操作审计日志查询接口
     │   └── system.ts                 # 用户、角色、权限、数据字典、站点、部门管理接口
@@ -46,6 +47,8 @@ frontend/
     │   │   └── PermissionButton.tsx  # 按钮级权限包裹组件（无权限自动隐藏或禁用）
     │   ├── Charts/
     │   │   └── BaseChart.tsx         # 响应式 ECharts 容器封装
+    │   ├── MetricProgress/
+    │   │   └── MetricProgress.tsx    # CPU/内存进度条组件（NULL 显示 `--`、阈值着色、悬停显示最近采集时间）
     │   └── ExcelImportModal/
     │       └── ExcelImportModal.tsx  # 三步式安全导入弹窗（执行中防关闭、状态机、超时/断网任务恢复查询）
     ├── hooks/
@@ -57,9 +60,11 @@ frontend/
     │   ├── login/                    # 左右分栏动态网络拓扑背景登录页（一次性图形验证码 + 记住账号）
     │   ├── dashboard/                # 资产统计仪表盘（KPI 卡片 + 5 组 ECharts 图表 + 近期变更快照）
     │   ├── assets/
-    │   │   ├── devices/              # 网络设备台账、DeviceFormDrawer（必填乐观锁 version）、DeviceDetailDrawer
+    │   │   ├── devices/              # 网络设备台账（含 CPU/内存进度条与采集轮询）、DeviceFormDrawer、DeviceDetailDrawer（含 ECharts 历史趋势 Tab）
     │   │   ├── credentials/          # 加密凭据模板页（仅展示脱敏状态，编辑留空保留原密文）
     │   │   └── change-history/       # 全局资产变更记录页（字段级红绿 Diff 对比表格 + JSON 快照）
+    │   ├── operations/
+    │   │   └── device-collection/    # 自动采集与巡检中心（KPI 概览、批次任务与明细抽屉、定时巡检策略管理）
     │   ├── system/
     │   │   ├── users/                # 用户管理（即时启停开关、多角色分配、管理员重置密码）
     │   │   ├── roles/                # 角色与卡片式权限分配抽屉
@@ -74,7 +79,7 @@ frontend/
     ├── stores/
     │   ├── useAuthStore.ts           # 内存 Access Token、当前用户与权限校验 Store（不持久化 Token 至 localStorage）
     │   └── useAppStore.ts            # 侧边栏折叠状态 Store
-    ├── types/                        # 对齐后端 Pydantic Schema 的 TypeScript 契约类型
+    ├── types/                        # 对齐后端 Pydantic Schema 的 TypeScript 契约类型（含 deviceCollection.ts 与阈值常量）
     └── utils/
         └── download.ts               # Blob 文件流下载与 Content-Disposition 中文文件名解析
 ```
@@ -137,6 +142,16 @@ npm run preview
    * **按钮级**：`PermissionButton.tsx` 精细控制「新增设备」「Excel 批量导入」「批量删除」等操作按钮显隐。
 4. **并发乐观锁与防覆盖**：设备编辑抽屉（`DeviceFormDrawer.tsx`）强制提交当前设备的 `version` 字段，后端执行数据库级原子校验，冲突时返回 `409 Conflict` 并提示刷新台账获取最新版本。
 5. **Excel 流式下载与中文文件名解析（`src/utils/download.ts`）**：针对 `/import-export/template`、`/error-report`、`/export` 等二进制接口使用 `responseType: 'blob'`，自动解析后端返回的 `filename*=UTF-8''...` 响应头，避免中文文件名乱码。
+6. **设备自动采集与巡检页面交互（`MetricProgress.tsx`、`DeviceDetailDrawer.tsx`、`pages/operations/device-collection/`）**：
+   * **指标展示与阈值配置**：CPU/内存使用率由 `MetricProgress` 统一渲染，未采集值（`null` / `undefined`）显示 `--` 而非 `0%`；告警颜色阈值统一维护在 `src/types/deviceCollection.ts` 的 `METRIC_THRESHOLDS`（`0~60%` 绿色、`60~80%` 橙色、`>=80%` 红色）。
+   * **非阻塞轮询与自动停止**：在台账页触发单台、批量或全量采集，或在「自动采集与巡检中心」查看运行中任务时，TanStack Query 通过 `refetchInterval` 按 2.5s–3s 轮询进度；一旦任务进入终态（`success` / `partial` / `failed` / `cancelled`），自动停止轮询并支持一键刷新台账。
+   * **历史指标曲线与时间窗口**：`DeviceDetailDrawer.tsx` 新增「运行指标历史」Tab，支持近 1h / 6h / 24h / 7d 与自定义时间范围查询，使用 `BaseChart`（ECharts）渲染 CPU 与内存双折线趋势图及近期在线状态时间轴。
+   * **定时策略与细粒度按钮控制**：巡检中心依据 `device_collection:read` / `run` / `cancel` / `manage` 分别控制菜单可见性、采集触发、任务取消与定时策略（`interval` / `daily` / `cron`）的增删改启停操作。
+
+### 巡检模块本地联调与调试说明
+
+* **路由与权限确认**：登录账号需具备 `device_collection:read` 才会在侧边栏「网络资产」分组下看到「自动采集与巡检」入口（`/operations/device-collection`）；若存量库刚执行完 `0002_device_collection` 迁移，请先在 `backend/` 下重新执行 `python scripts/init_db.py` 补齐角色权限，然后重新登录刷新前端权限集合。
+* **联调异步进度条**：后端需启动 Redis + Celery Worker（或在本地开发 `.env` 临时启用 `CELERY_TASK_ALWAYS_EAGER=true`）；前端通过 Vite 代理将 `/api/v1/device-collection/*` 转发至 `127.0.0.1:8000`，可在浏览器 DevTools Network 面板观察轮询请求与终态停轮行为。
 
 ---
 

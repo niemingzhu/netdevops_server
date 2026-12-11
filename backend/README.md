@@ -1,6 +1,6 @@
 # 企业级网络设备资产管理系统 — 后端服务 (NetOps Asset Management API)
 
-基于 **Python 3.11+ / FastAPI / SQLAlchemy 2.x / Pydantic v2 / Alembic / PostgreSQL / Redis** 构建的企业级网络设备资产管理后端服务，支持多厂商（Huawei / H3C / Cisco / Ruijie 等）网络设备全生命周期管理、RBAC 细粒度权限控制、加密凭据隔离、资产字段级变更追踪、Excel 两阶段安全导入与游标流式导出。
+基于 **Python 3.11+ / FastAPI / SQLAlchemy 2.x / Pydantic v2 / Alembic / Celery 5 / Netmiko / PySNMP 7 / PostgreSQL / Redis** 构建的企业级网络设备资产管理后端服务，支持多厂商（Huawei / H3C / Cisco / Ruijie 等）网络设备全生命周期管理、**多厂商自动采集与定时巡检**、RBAC 细粒度权限控制、加密凭据隔离、资产字段级变更追踪、Excel 两阶段安全导入与游标流式导出。
 
 ---
 
@@ -14,33 +14,35 @@ backend/
 │   ├── env.py
 │   ├── script.py.mako
 │   └── versions/
-│       └── 0001_initial_schema.py # 正式初始迁移脚本（完整 14 张核心表、外键与部分唯一索引）
+│       ├── 0001_initial_schema.py    # 正式初始迁移脚本（14 张基础核心表、外键与部分唯一索引）
+│       └── 0002_device_collection.py # 增量迁移脚本（设备采集指标列、field_sources 与 4 张巡检表）
 ├── alembic.ini
 ├── scripts/
 │   └── init_db.py                # 幂等初始化脚本（强制环境变量密码、生产禁演示数据、首次登录强制改密）
 ├── app/
 │   ├── main.py                   # FastAPI 入口、中间件（Request-ID / CORS / CSP 与安全头）、/health 安全存储探针
+│   ├── collectors/               # 多厂商采集驱动（NetmikoCollector、SnmpCollector、Parsers、14 个 TextFSM 模板、OID Profile）
 │   ├── core/
 │   │   ├── config.py             # Pydantic Settings（生产强制校验 REDIS_URL / HTTPS CORS_ORIGINS / SEED_DEMO_DATA）
 │   │   ├── security.py           # JWT (iss/aud/jti/sub)、Refresh Token SHA-256 哈希、Bcrypt、Fernet 加解密
 │   │   ├── captcha.py            # 一次性 SVG 图形验证码（Redis GETDEL/Lua 原子消费，生产 Fail-Closed）
 │   │   ├── rate_limiter.py       # 账号 + IP 双维度登录限流（Redis Lua 原子计数，生产 Fail-Closed）
-│   │   ├── permissions.py        # RBAC 14 项权限编码常量与校验器（含 import:manage_all）
+│   │   ├── device_lock.py        # 设备级分布式互斥锁（Redis Lua 安全释放 + 本地内存回退，带 TTL）
+│   │   ├── permissions.py        # RBAC 18 项权限编码常量与校验器（含 import:manage_all 与 device_collection:*）
 │   │   ├── exception_handlers.py # 统一业务异常与全局 JSON 异常处理器
 │   │   └── logging.py            # 按天轮转结构化日志（app.log / error.log）
-│   ├── db/
-│   │   ├── base.py               # DeclarativeBase、PG/SQLite 双库适配类型、软删除 Mixin
-│   │   └── session.py            # Engine、SessionLocal 与 get_db 依赖注入
-│   ├── models/                   # SQLAlchemy 2.x ORM 模型（14 张核心表，含 refresh_tokens）
+│   ├── db/                       # DeclarativeBase、PG/SQLite 双库适配类型、软删除 Mixin、SessionLocal
+│   ├── models/                   # SQLAlchemy 2.x ORM 模型（18 张核心表，含 device_metrics/collection_jobs/schedules）
 │   ├── schemas/                  # Pydantic v2 请求校验与脱敏响应模型（SessionTokenResponse 不含 refresh_token）
-│   ├── repositories/             # 数据仓储层（原子乐观锁、Token 原子抢占、任务过期原子抢占、游标导出）
-│   ├── services/                 # 核心业务逻辑层（原子轮换认证、设备 Diff、Excel 引擎、审计）
+│   ├── repositories/             # 数据仓储层（原子乐观锁、Token/导入原子抢占、游标导出、采集指标与任务仓储）
+│   ├── services/                 # 核心业务逻辑层（原子轮换认证、设备 Diff、Excel 引擎、自动采集/任务/定时调度、审计）
+│   ├── tasks/                    # Celery 应用配置、异步并发采集任务、Beat 定时调度与历史指标清理任务
 │   ├── utils/
 │   │   └── excel_helper.py       # Excel 模板生成、公式注入防护、流式导出工具
 │   ├── api/
 │   │   ├── deps.py               # JWT 鉴权、TRUSTED_PROXIES 可信代理链 IP 解析与 RBAC 依赖
-│   │   └── v1/                   # RESTful API 路由（auth/devices/dashboard/import_export/...）
-│   └── tests/                    # Pytest 自动化测试套件（28 项全量用例，含 test_security_hardening.py）
+│   │   └── v1/                   # RESTful API 路由（auth/devices/device_collection/dashboard/import_export/...）
+│   └── tests/                    # Pytest 自动化测试套件（32 项全量用例，含 test_device_collection.py 与安全专项）
 ├── requirements.txt
 └── .env.example
 ```
@@ -107,6 +109,23 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 * Swagger 在线文档：`/docs`（`APP_ENV=production` 时自动关闭）
 * ReDoc 文档：`/redoc`
 
+### 5. 启动与调试自动采集模块（Celery Worker / Beat）
+
+在 `backend/` 目录下且 `.env` 已配置 `REDIS_URL`（或 `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND`）时，可分别启动 Worker 与 Beat：
+
+```powershell
+# 启动 Celery Worker（Windows 下使用 --pool=solo 或 --pool=threads，Linux 生产环境默认 prefork）
+celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --pool=solo
+
+# 启动 Celery Beat（单实例运行，每 30 秒扫描到期定时巡检策略，每日 03:30 清理过期历史指标）
+celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO
+```
+
+本地开发与解析器调试建议：
+* **无 Redis 同步调试**：可在 `backend/.env` 中临时设置 `CELERY_TASK_ALWAYS_EAGER=true`，此时调用采集接口会在当前进程内同步执行任务（生产环境禁止开启）。
+* **单点调试 TextFSM 解析模板**：可直接对真实交换机回显运行自定义模板验证，自定义模板位于 `app/collectors/templates/<vendor>/`，解析顺序为先匹配 `ntc-templates`，再由自定义模板兜底补齐缺失字段。
+* **扩展厂商驱动或 SNMP OID**：可在 `app/collectors/registry.py` 注册新厂商命令集，或在 `app/collectors/oids/` 注册带 `model_pattern` / `software_pattern` 优先级的 `VendorOIDProfile`。
+
 ---
 
 ## 三、核心 API 模块一览（Prefix: `/api/v1`）
@@ -114,12 +133,13 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 | 模块 | 路径前缀 | 核心能力 |
 | :--- | :--- | :--- |
 | **认证中心** | `/auth` | 一次性图形验证码 (`/captcha`)、登录签发短期 Access Token（JSON 不含 `refresh_token`）+ HttpOnly Refresh Cookie + CSRF Cookie、数据库原子 Refresh 轮换与重放家族吊销、退出撤销服务端会话、当前用户信息（含 `must_change_password`）、修改密码 |
-| **网络设备资产** | `/devices` | CRUD、13 维组合筛选与白名单排序、批量软删除、必填 `version` 数据库级原子乐观锁、主数据与字典强校验、多维统计 |
+| **网络设备资产** | `/devices` | CRUD、13 维组合筛选与白名单排序、批量软删除、必填 `version` 数据库级原子乐观锁、主数据与字典强校验、多维统计、`field_sources` 字段来源跟踪 |
+| **设备自动采集** | `/device-collection` | 采集概览 (`/overview`)、单台/批量/全量异步采集、批次任务进度与设备明细查询、任务取消、设备历史性能曲线 (`/devices/{id}/history`)、定时巡检策略 CRUD/启停/立即执行 (`/schedules/*`) |
 | **统计仪表盘** | `/dashboard` | KPI 概览、厂商/类型/状态/站点/区域分布、近 7 天变更趋势、近期变更动态 |
 | **Excel 导入导出** | `/import-export` | 动态下拉模板下载、64 KiB 分块上传与 ZIP 安全预检、数据库共享暂存（24h TTL）、带过期校验的原子状态抢占确认导入（`skip`/`update`/`reject`）、按操作人隔离任务查询与错误报告下载、主键游标分批防公式注入流式导出 |
 | **加密凭据管理** | `/credentials` | Fernet 加密存储 SSH/Enable/SNMP 凭据，API 响应仅返回 `has_*` 布尔状态 |
 | **基础主数据** | `/dictionaries`, `/sites`, `/departments` | 统一数据字典、物理站点、多级部门维护与删除保护 |
-| **用户与角色** | `/users`, `/roles` | 用户启停/重置密码（自动撤销历史会话）、4 大默认角色、14 项权限分配与内置角色保护 |
+| **用户与角色** | `/users`, `/roles` | 用户启停/重置密码（自动撤销历史会话）、4 大默认角色、18 项权限分配与内置角色保护 |
 | **审计与变更日志** | `/logs` | 全链路操作审计日志（敏感参数自动脱敏、可信来源 IP）、设备字段级前后 Diff 变更历史 |
 
 ---
@@ -129,9 +149,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 | 角色编码 | 角色名称 | 默认权限范围 |
 | :--- | :--- | :--- |
 | `super_admin` | 超级管理员 | 拥有系统全部权限（自动放行） |
-| `network_admin` | 网络管理员 | 设备增删改查、批量导入导出、管理全部导入任务 (`import:manage_all`)、凭据/字典/站点部门管理、日志与仪表盘 |
-| `network_operator` | 网络运维人员 | 设备查询/修改/导出、日志与仪表盘 |
-| `normal_user` | 普通用户 | 仅仪表盘与设备资产只读查询 |
+| `network_admin` | 网络管理员 | 设备增删改查、批量导入导出、管理全部导入任务 (`import:manage_all`)、设备自动采集全量权限 (`device_collection:read/run/manage/cancel`)、凭据/字典/站点部门管理、日志与仪表盘 |
+| `network_operator` | 网络运维人员 | 设备查询/修改/导出、设备采集查看与触发 (`device_collection:read/run`)、日志与仪表盘 |
+| `normal_user` | 普通用户 | 仅仪表盘与设备资产只读查询（不含采集任务管理与触发权限） |
 
 ---
 
@@ -154,6 +174,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
    * 导入确认通过 `UPDATE import_tasks SET status='processing' WHERE task_no=:no AND status='previewed' AND (expires_at IS NULL OR expires_at > :now)` 原子抢占，同时防并发重复执行与过期竞态窗口；暂存数据存数据库并带 24 小时过期自动清理；导出采用主键倒序游标分批查询并及时 `expunge`。
 5. **凭据隔离、审计脱敏与防注入**：
    * `device_credentials` 表使用 `Fernet (AES-128-CBC + HMAC-SHA256)` 加密落库；`AuditService` 递归脱敏密码与 Token；动态排序采用白名单；导出与错误报告自动中和公式注入载荷；全局响应注入 `CSP`、`X-Content-Type-Options`、`X-Frame-Options` 等安全头。
+6. **自动采集安全与并发隔离**：
+   * **队列零明文凭据**：Celery 任务仅传递 `job_id` 与控制参数，Worker 消费时按需查库解密 `device_credentials`，SSH 临时私钥文件以 `0600` 权限创建并在 `finally` 中强制删除。
+   * **设备级互斥与指标隔离**：`DeviceCollectionLock` 通过 Redis `SET NX EX` + Lua 校验 token 释放防止同一设备并发采集；常规巡检仅更新运行指标时显式保持 `updated_at = NetworkDevice.updated_at`，不触碰乐观锁 `version`；`field_sources` 保护人工维护的型号/版本/序列号不被自动采集覆盖，采集失败不清空历史有效指标。
 
 ---
 
@@ -166,4 +189,4 @@ cd backend
 pytest app/tests -v
 ```
 
-当前共包含 **28 项全量自动化测试**（含 `test_security_hardening.py` 专项覆盖 T01–T14）。
+当前共包含 **32 项全量自动化测试**（含 `test_device_collection.py` 采集模块专项与 `test_security_hardening.py` 安全专项 T01–T14）。
