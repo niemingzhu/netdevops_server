@@ -67,7 +67,7 @@ export interface NetworkDeviceCreate {
 }
 
 export interface NetworkDeviceUpdate extends Partial<NetworkDeviceCreate> {
-  version?: number;
+  version: number;
 }
 
 export interface DeviceListParams {
@@ -143,6 +143,24 @@ export interface ImportConfirmResponse {
   failed_rows: number;
   has_error_report: boolean;
   errors: ImportRowError[];
+}
+
+export interface ImportTaskItem {
+  id: number;
+  task_no: string;
+  file_name: string;
+  file_size: number;
+  import_mode: string;
+  status: 'pending' | 'previewed' | 'processing' | 'completed' | 'failed' | 'expired';
+  total_rows: number;
+  success_rows: number;
+  failed_rows: number;
+  error_details: ImportRowError[] | null;
+  operator_id: number | null;
+  operator_name: string;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
 }
 
 export interface DictionaryItem {

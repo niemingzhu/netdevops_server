@@ -112,7 +112,7 @@ class NetworkDeviceUpdate(BaseModel):
     description: str | None = None
     extra_data: dict[str, Any] | None = None
 
-    version: int | None = Field(default=None, ge=1, description="乐观锁版本号（传入时校验并发冲突）")
+    version: int = Field(..., ge=1, description="乐观锁版本号（必填，用于数据库级原子并发控制）")
     change_reason: str | None = Field(default=None, max_length=255, description="变更原因")
 
     @field_validator("management_ip")

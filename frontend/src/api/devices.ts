@@ -11,6 +11,7 @@ import type {
   ImportConfirmRequest,
   ImportConfirmResponse,
   ImportPreviewResponse,
+  ImportTaskItem,
   NetworkDevice,
   NetworkDeviceCreate,
   NetworkDeviceUpdate,
@@ -84,6 +85,9 @@ export const importExportApi = {
         timeout: 120_000,
       }),
     ),
+
+  getTask: (taskNo: string) =>
+    unwrapResponse(apiClient.get<ApiResponse<ImportTaskItem>>(`/import-export/tasks/${taskNo}`)),
 
   downloadErrorReport: async (taskNo: string) => {
     const resp = await apiClient.get<Blob>(`/import-export/tasks/${taskNo}/error-report`, {

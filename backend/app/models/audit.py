@@ -73,12 +73,22 @@ class ImportTask(Base, TimestampMixin):
         String(20), default="reject", nullable=False, comment="skip/update/reject"
     )
     status: Mapped[str] = mapped_column(
-        String(20), default="pending", nullable=False, index=True, comment="previewed/completed/failed"
+        String(20),
+        default="pending",
+        nullable=False,
+        index=True,
+        comment="previewed/processing/completed/failed/expired",
     )
     total_rows: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     success_rows: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_rows: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error_details: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONType, nullable=True)
+    staging_data: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONType, nullable=True, comment="预检暂存行数据（数据库共享，确认或过期后清空）"
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True, comment="预检暂存过期时间"
+    )
     operator_id: Mapped[int | None] = mapped_column(
         BigIntPK, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )

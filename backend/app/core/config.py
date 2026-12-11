@@ -30,19 +30,55 @@ class Settings(BaseSettings):
     # JWT 配置
     JWT_SECRET_KEY: str = Field(..., min_length=32, description="JWT 签名密钥")
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=5, le=1440)
+    JWT_ISSUER: str = Field(default="netops-asset-api", min_length=1, description="JWT 签发者 (iss)")
+    JWT_AUDIENCE: str = Field(default="netops-asset-web", min_length=1, description="JWT 受众 (aud)")
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=5, le=1440)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1, le=90)
+
+    # HttpOnly Cookie 与 CSRF 防护配置
+    REFRESH_COOKIE_NAME: str = "netops_refresh_token"
+    CSRF_COOKIE_NAME: str = "netops_csrf_token"
+    CSRF_HEADER_NAME: str = "X-CSRF-Token"
+    COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
+    COOKIE_SECURE: bool | None = Field(
+        default=None,
+        description="是否强制仅 HTTPS 传输 Cookie（未设置时 production 自动为 true，本地开发为 false）",
+    )
+    COOKIE_PATH: str = "/api/v1/auth"
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        if self.COOKIE_SECURE is not None:
+            return self.COOKIE_SECURE
+        return self.APP_ENV == "production"
+
+    # Redis 配置（生产多 Worker 环境用于共享图形验证码与登录频率限制；留空则使用单进程内存存储）
+    REDIS_URL: str | None = Field(default=None, description="Redis 连接串，如 redis://127.0.0.1:6379/0")
+    CAPTCHA_REDIS_PREFIX: str = "netops:captcha:"
+    RATE_LIMIT_REDIS_PREFIX: str = "netops:login_rl:"
 
     # 登录图形验证码安全配置
     LOGIN_CAPTCHA_ENABLED: bool = True
     CAPTCHA_EXPIRE_SECONDS: int = Field(default=180, ge=30, le=600)
 
+    # 登录频率限制安全配置（账号 + IP 双维度防爆破）
+    LOGIN_RATE_LIMIT_ENABLED: bool = True
+    LOGIN_MAX_FAILED_ATTEMPTS_ACCOUNT: int = Field(default=5, ge=1, le=100)
+    LOGIN_MAX_FAILED_ATTEMPTS_IP: int = Field(default=15, ge=1, le=500)
+    LOGIN_FAIL_WINDOW_SECONDS: int = Field(default=900, ge=60, le=86400)
+    LOGIN_LOCKOUT_SECONDS: int = Field(default=900, ge=60, le=86400)
+
     # Fernet 对称加密密钥（用于加密网络设备密码、SNMP Community、SSH 私钥）
     CREDENTIAL_ENCRYPTION_KEY: str = Field(..., min_length=32)
 
-    # Excel 资源保护阈值
+    # Excel 资源保护阈值与暂存生命周期配置
     EXCEL_MAX_FILE_SIZE_MB: int = Field(default=10, ge=1, le=50)
+    EXCEL_MAX_UNCOMPRESSED_MB: int = Field(default=50, ge=5, le=200)
+    EXCEL_MAX_SHEETS: int = Field(default=10, ge=1, le=50)
     EXCEL_MAX_IMPORT_ROWS: int = Field(default=5000, ge=100, le=50000)
+    EXCEL_MAX_PARSE_SECONDS: int = Field(default=30, ge=5, le=300)
+    IMPORT_STAGING_TTL_HOURS: int = Field(default=24, ge=1, le=168)
+    EXCEL_EXPORT_BATCH_SIZE: int = Field(default=500, ge=50, le=5000)
 
     # 日志配置
     LOG_LEVEL: str = "INFO"

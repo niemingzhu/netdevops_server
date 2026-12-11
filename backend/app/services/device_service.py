@@ -3,9 +3,10 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.exception_handlers import ConflictException, NotFoundException
+from app.core.exception_handlers import AppException, ConflictException, NotFoundException
 from app.models.audit import AssetChangeLog
 from app.models.device import NetworkDevice
 from app.models.rbac import User
@@ -56,6 +57,16 @@ TRACKED_DEVICE_FIELDS: tuple[str, ...] = (
     "extra_data",
 )
 
+# 需要校验活跃数据字典编码的设备字段 -> 字典类型映射
+DICT_FIELD_TYPE_MAP: dict[str, str] = {
+    "vendor": "vendor",
+    "device_type": "device_type",
+    "device_role": "device_role",
+    "status": "asset_status",
+    "online_status": "online_status",
+    "management_protocol": "mgmt_protocol",
+}
+
 
 def _to_json_safe(value: Any) -> Any:
     if isinstance(value, (date, datetime)):
@@ -73,18 +84,64 @@ class DeviceService:
         self.repo = DeviceRepository(db)
         self.audit = AuditService(db)
 
-    def _sync_org_names(self, data: dict[str, Any]) -> None:
-        """若传入了 site_id / department_id 且未显式提供名称，则自动同步主数据名称"""
-        if data.get("site_id") and not data.get("site"):
-            site_obj = self.repo.get_site_by_id(data["site_id"])
-            if site_obj:
+    def _raise_conflict_from_integrity(self, exc: IntegrityError) -> None:
+        """统一回滚并将数据库级唯一/外键约束异常转换为明确的 HTTP 409"""
+        self.db.rollback()
+        err_text = str(exc.orig or exc).lower()
+        if "hostname" in err_text:
+            raise ConflictException("并发写入冲突：设备名称已存在，请更换后重试") from exc
+        if "management_ip" in err_text:
+            raise ConflictException("并发写入冲突：管理 IP 已被其他设备占用") from exc
+        if "serial_number" in err_text:
+            raise ConflictException("并发写入冲突：设备序列号已存在") from exc
+        raise ConflictException("数据唯一性或关联约束冲突，请检查设备名称、管理 IP 或序列号后重试") from exc
+
+    def _validate_and_sync_references(self, data: dict[str, Any]) -> None:
+        """
+        主动校验主数据与字典关联有效性，避免脏外键与非法编码入库：
+        - 站点是否存在且已启用（并同步 site/region）
+        - 部门是否存在且已启用（并同步 department）
+        - 加密凭据模板是否存在
+        - 字典编码是否存在于已启用的字典配置中
+        """
+        site_id = data.get("site_id")
+        if site_id is not None:
+            site_obj = self.repo.get_site_by_id(site_id)
+            if not site_obj:
+                raise AppException(f"关联的物理站点不存在 (site_id={site_id})", code=40031)
+            if not site_obj.is_active:
+                raise AppException(f"关联的物理站点 '{site_obj.name}' 已停用，无法绑定", code=40031)
+            if not data.get("site"):
                 data["site"] = site_obj.name
-                if not data.get("region") and site_obj.region:
-                    data["region"] = site_obj.region
-        if data.get("department_id") and not data.get("department"):
-            dept_obj = self.repo.get_department_by_id(data["department_id"])
-            if dept_obj:
+            if not data.get("region") and site_obj.region:
+                data["region"] = site_obj.region
+
+        department_id = data.get("department_id")
+        if department_id is not None:
+            dept_obj = self.repo.get_department_by_id(department_id)
+            if not dept_obj:
+                raise AppException(f"关联的部门不存在 (department_id={department_id})", code=40032)
+            if not dept_obj.is_active:
+                raise AppException(f"关联的部门 '{dept_obj.name}' 已停用，无法绑定", code=40032)
+            if not data.get("department"):
                 data["department"] = dept_obj.name
+
+        credential_id = data.get("credential_id")
+        if credential_id is not None:
+            cred_obj = self.repo.get_credential_by_id(credential_id)
+            if not cred_obj:
+                raise AppException(f"关联的加密凭据模板不存在或已删除 (credential_id={credential_id})", code=40033)
+
+        for field_name, dict_type in DICT_FIELD_TYPE_MAP.items():
+            val = data.get(field_name)
+            if val is None or val == "":
+                continue
+            valid_codes = self.repo.get_active_dict_codes(dict_type)
+            if valid_codes and val not in valid_codes:
+                raise AppException(
+                    f"字段 '{field_name}' 的值 '{val}' 不在有效的 '{dict_type}' 数据字典编码中",
+                    code=40034,
+                )
 
     def _check_uniqueness(
         self,
@@ -163,7 +220,7 @@ class DeviceService:
         client_ip: str | None = None,
     ) -> NetworkDevice:
         data = payload.model_dump(exclude={"change_reason"})
-        self._sync_org_names(data)
+        self._validate_and_sync_references(data)
         self._check_uniqueness(
             hostname=data["hostname"],
             management_ip=data["management_ip"],
@@ -171,34 +228,37 @@ class DeviceService:
         )
 
         device = NetworkDevice(**data)
-        self.repo.create(device)
-
-        after_snapshot = _snapshot_device(device)
-        self.repo.add_change_log(
-            AssetChangeLog(
-                device_id=device.id,
-                device_hostname=device.hostname,
-                device_ip=device.management_ip,
-                change_type="CREATE",
-                changed_fields=[k for k, v in after_snapshot.items() if v is not None],
-                before_data=None,
-                after_data=after_snapshot,
-                change_reason=payload.change_reason or "手动新增设备入库",
-                operator_id=operator.id,
-                operator_name=operator.real_name,
+        try:
+            self.repo.create(device)
+            after_snapshot = _snapshot_device(device)
+            self.repo.add_change_log(
+                AssetChangeLog(
+                    device_id=device.id,
+                    device_hostname=device.hostname,
+                    device_ip=device.management_ip,
+                    change_type="CREATE",
+                    changed_fields=[k for k, v in after_snapshot.items() if v is not None],
+                    before_data=None,
+                    after_data=after_snapshot,
+                    change_reason=payload.change_reason or "手动新增设备入库",
+                    operator_id=operator.id,
+                    operator_name=operator.real_name,
+                )
             )
-        )
-        self.audit.record(
-            module="设备资产",
-            action=f"新增网络设备: {device.hostname} ({device.management_ip})",
-            http_method="POST",
-            request_path="/api/v1/devices",
-            user_id=operator.id,
-            username=operator.username,
-            client_ip=client_ip,
-            request_params=payload.model_dump(mode="json"),
-        )
-        self.db.commit()
+            self.audit.record(
+                module="设备资产",
+                action=f"新增网络设备: {device.hostname} ({device.management_ip})",
+                http_method="POST",
+                request_path="/api/v1/devices",
+                user_id=operator.id,
+                username=operator.username,
+                client_ip=client_ip,
+                request_params=payload.model_dump(mode="json"),
+            )
+            self.db.commit()
+        except IntegrityError as exc:
+            self._raise_conflict_from_integrity(exc)
+
         self.db.refresh(device)
         return device
 
@@ -211,8 +271,8 @@ class DeviceService:
     ) -> NetworkDevice:
         device = self.get_device(device_id)
 
-        # 乐观锁并发更新校验
-        if payload.version is not None and payload.version != device.version:
+        # 快速前置版本提示（真正的并发隔离由下方数据库原子 UPDATE 保证）
+        if payload.version != device.version:
             raise ConflictException(
                 f"并发更新冲突：当前设备版本为 v{device.version}，提交版本为 v{payload.version}，请刷新后重试"
             )
@@ -221,7 +281,7 @@ class DeviceService:
         if not update_data:
             return device
 
-        self._sync_org_names(update_data)
+        self._validate_and_sync_references(update_data)
         self._check_uniqueness(
             hostname=update_data.get("hostname"),
             management_ip=update_data.get("management_ip"),
@@ -233,49 +293,70 @@ class DeviceService:
         changed_fields: list[str] = []
         before_diff: dict[str, Any] = {}
         after_diff: dict[str, Any] = {}
+        atomic_values: dict[str, Any] = {}
 
         for field, new_val in update_data.items():
             old_val = getattr(device, field)
             if old_val != new_val:
-                setattr(device, field, new_val)
+                atomic_values[field] = new_val
                 if field in TRACKED_DEVICE_FIELDS:
                     changed_fields.append(field)
                     before_diff[field] = before_snapshot[field]
                     after_diff[field] = _to_json_safe(new_val)
 
-        if not changed_fields:
+        if not atomic_values:
             return device
 
-        device.version += 1
         change_type = "STATUS" if set(changed_fields).issubset({"status", "online_status"}) else "UPDATE"
+        new_hostname = atomic_values.get("hostname", device.hostname)
+        new_ip = atomic_values.get("management_ip", device.management_ip)
 
-        self.repo.add_change_log(
-            AssetChangeLog(
+        try:
+            # 数据库级原子乐观锁更新：WHERE id=:id AND is_deleted=false AND version=:version
+            affected_rows = self.repo.atomic_update_with_version(
                 device_id=device.id,
-                device_hostname=device.hostname,
-                device_ip=device.management_ip,
-                change_type=change_type,
-                changed_fields=changed_fields,
-                before_data=before_diff,
-                after_data=after_diff,
-                change_reason=payload.change_reason or "更新设备资产信息",
-                operator_id=operator.id,
-                operator_name=operator.real_name,
+                expected_version=payload.version,
+                values=atomic_values,
             )
-        )
-        self.audit.record(
-            module="设备资产",
-            action=f"修改网络设备: {device.hostname} (变更字段: {', '.join(changed_fields)})",
-            http_method="PUT",
-            request_path=f"/api/v1/devices/{device_id}",
-            user_id=operator.id,
-            username=operator.username,
-            client_ip=client_ip,
-            request_params=payload.model_dump(mode="json", exclude_unset=True),
-        )
-        self.db.commit()
-        self.db.refresh(device)
-        return device
+            if affected_rows == 0:
+                self.db.rollback()
+                raise ConflictException(
+                    "并发更新冲突：设备已被其他用户修改或删除，请刷新获取最新版本后重试"
+                )
+
+            self.repo.add_change_log(
+                AssetChangeLog(
+                    device_id=device.id,
+                    device_hostname=new_hostname,
+                    device_ip=new_ip,
+                    change_type=change_type,
+                    changed_fields=changed_fields,
+                    before_data=before_diff,
+                    after_data=after_diff,
+                    change_reason=payload.change_reason or "更新设备资产信息",
+                    operator_id=operator.id,
+                    operator_name=operator.real_name,
+                )
+            )
+            self.audit.record(
+                module="设备资产",
+                action=f"修改网络设备: {new_hostname} (变更字段: {', '.join(changed_fields)})",
+                http_method="PUT",
+                request_path=f"/api/v1/devices/{device_id}",
+                user_id=operator.id,
+                username=operator.username,
+                client_ip=client_ip,
+                request_params=payload.model_dump(mode="json", exclude_unset=True),
+            )
+            self.db.commit()
+        except IntegrityError as exc:
+            self._raise_conflict_from_integrity(exc)
+
+        self.db.expire(device)
+        updated_device = self.repo.get_by_id(device_id)
+        if not updated_device:
+            raise NotFoundException(f"网络设备不存在 (id={device_id})")
+        return updated_device
 
     def delete_device(
         self,

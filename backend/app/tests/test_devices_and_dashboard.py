@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
+from app.models.device import NetworkDevice
+from app.models.organization import Department, Site
+from app.repositories.device_repo import DeviceRepository
+from app.services.device_service import DeviceService
 from app.tests.conftest import login_and_get_headers
 
 
@@ -272,3 +277,112 @@ def test_device_filtering_sorting_pagination_and_batch_delete(client: TestClient
 
     after_stats = client.get("/api/v1/devices/statistics", headers=admin_headers).json()["data"]
     assert after_stats["total"] == 1
+
+
+def test_device_atomic_optimistic_lock_integrity_and_reference_validation(
+    client: TestClient, db_session: Session, monkeypatch
+) -> None:
+    admin_headers = login_and_get_headers(client, "admin", "Admin@123456")
+
+    # 1. 创建基础测试设备
+    create_resp = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json=_make_device_payload("LOCK-TEST-SW01", "10.30.0.1", serial_number="SN-LOCK-01"),
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    dev_id = create_resp.json()["data"]["id"]
+
+    # 2. 更新接口强制要求 version，不传返回 422
+    no_ver = client.put(
+        f"/api/v1/devices/{dev_id}",
+        headers=admin_headers,
+        json={"rack": "B01"},
+    )
+    assert no_ver.status_code == 422
+
+    # 3. 验证数据库级原子乐观锁：模拟在应用层检查之后、数据库原子 UPDATE 之前版本已被并发修改
+    repo = DeviceRepository(db_session)
+    assert repo.atomic_update_with_version(dev_id, expected_version=1, values={"rack": "Z01"}) == 1
+    db_session.commit()
+    # 再次以旧版本 1 原子更新，影响行数必为 0
+    assert repo.atomic_update_with_version(dev_id, expected_version=1, values={"rack": "Z02"}) == 0
+    db_session.rollback()
+
+    # 通过 API 提交过期 version=1 -> 409
+    stale = client.put(
+        f"/api/v1/devices/{dev_id}",
+        headers=admin_headers,
+        json={"rack": "Z03", "version": 1},
+    )
+    assert stale.status_code == 409
+
+    # 4. 并发唯一性竞争窗口：绕过前置 _check_uniqueness 触发数据库 IntegrityError -> 应转换为 HTTP 409
+    monkeypatch.setattr(DeviceService, "_check_uniqueness", lambda self, **kwargs: None)
+    race_dup = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json=_make_device_payload("LOCK-TEST-SW01", "10.30.0.2"),
+    )
+    assert race_dup.status_code == 409
+    assert "设备名称" in race_dup.json()["message"]
+
+    # 5. 主数据与字典关联校验
+    # 5a. 不存在的站点 / 部门 / 凭据
+    bad_site = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json={**_make_device_payload("REF-SW01", "10.30.0.11"), "site_id": 99999},
+    )
+    assert bad_site.status_code == 400
+    assert bad_site.json()["code"] == 40031
+
+    bad_dept = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json={**_make_device_payload("REF-SW02", "10.30.0.12"), "department_id": 99999},
+    )
+    assert bad_dept.status_code == 400
+    assert bad_dept.json()["code"] == 40032
+
+    bad_cred = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json={**_make_device_payload("REF-SW03", "10.30.0.13"), "credential_id": 99999},
+    )
+    assert bad_cred.status_code == 400
+    assert bad_cred.json()["code"] == 40033
+
+    # 5b. 已停用的站点与部门不允许绑定
+    inactive_site = Site(code="DIS-SITE", name="停用站点", is_active=False)
+    inactive_dept = Department(code="DIS-DEPT", name="停用部门", is_active=False)
+    db_session.add_all([inactive_site, inactive_dept])
+    db_session.commit()
+
+    dis_site_resp = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json={**_make_device_payload("REF-SW04", "10.30.0.14"), "site_id": inactive_site.id},
+    )
+    assert dis_site_resp.status_code == 400
+    assert dis_site_resp.json()["code"] == 40031
+
+    dis_dept_resp = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json={**_make_device_payload("REF-SW05", "10.30.0.15"), "department_id": inactive_dept.id},
+    )
+    assert dis_dept_resp.status_code == 400
+    assert dis_dept_resp.json()["code"] == 40032
+
+    # 5c. 非法字典编码拦截
+    bad_vendor = client.post(
+        "/api/v1/devices",
+        headers=admin_headers,
+        json=_make_device_payload("REF-SW06", "10.30.0.16", vendor="UnknownVendor"),
+    )
+    assert bad_vendor.status_code == 400
+    assert bad_vendor.json()["code"] == 40034
+
+    # 确认数据库未写入脏数据
+    assert db_session.query(NetworkDevice).filter(NetworkDevice.hostname == "REF-SW06").count() == 0

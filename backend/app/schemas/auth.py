@@ -19,7 +19,19 @@ class LoginRequest(BaseModel):
 
 
 class RefreshTokenRequest(BaseModel):
-    refresh_token: str = Field(..., min_length=10, description="Refresh Token")
+    refresh_token: str | None = Field(
+        default=None,
+        min_length=10,
+        description="Refresh Token（浏览器优先通过 HttpOnly Cookie 自动携带，API 客户端也可通过 Body 提交）",
+    )
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = Field(
+        default=None,
+        min_length=10,
+        description="可选：当前会话的 Refresh Token，传入后精确撤销对应会话；不传则撤销当前用户所有会话",
+    )
 
 
 class ChangePasswordRequest(BaseModel):

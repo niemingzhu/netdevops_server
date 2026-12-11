@@ -34,6 +34,7 @@ DEFAULT_PERMISSIONS = [
     ("device:update", "修改设备资产", "button", None, "PUT", "/api/v1/devices/*"),
     ("device:delete", "删除设备资产", "button", None, "DELETE", "/api/v1/devices/*"),
     ("device:import", "批量导入设备", "button", None, "POST", "/api/v1/import-export/import"),
+    ("import:manage_all", "管理全部导入任务", "button", None, "*", "/api/v1/import-export/tasks"),
     ("device:export", "导出设备资产", "button", None, "POST", "/api/v1/import-export/export"),
     ("user:manage", "用户管理", "menu", "/system/users", "*", "/api/v1/users"),
     ("role:manage", "角色权限管理", "menu", "/system/roles", "*", "/api/v1/roles"),
@@ -59,6 +60,7 @@ DEFAULT_ROLES = {
             "device:update",
             "device:delete",
             "device:import",
+            "import:manage_all",
             "device:export",
             "log:read",
             "dict:manage",
@@ -96,6 +98,7 @@ def init_dictionaries(db: Session) -> None:
         ("device_role", "agg_switch", "汇聚交换机", "orange", None, 2),
         ("device_role", "access_switch", "接入交换机", "blue", None, 3),
         ("device_role", "border_router", "出口路由器", "purple", None, 4),
+        ("device_role", "perimeter_fw", "边界防火墙", "volcano", None, 5),
         ("asset_status", "in_use", "在用", "green", None, 1),
         ("asset_status", "disabled", "停用", "default", None, 2),
         ("asset_status", "maintenance", "维修", "orange", None, 3),
@@ -155,6 +158,11 @@ def init_rbac_and_seed(db: Session) -> None:
             role = Role(code=code, name=cfg["name"], description=cfg["description"], is_builtin=True)
             role.permissions = [perm_map[p] for p in cfg["perms"]]
             db.add(role)
+        else:
+            existing_codes = {p.code for p in role.permissions}
+            for p_code in cfg["perms"]:
+                if p_code not in existing_codes:
+                    role.permissions.append(perm_map[p_code])
         role_map[code] = role
     db.flush()
 

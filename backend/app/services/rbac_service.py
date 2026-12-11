@@ -6,6 +6,7 @@ from app.core.exception_handlers import AppException, ConflictException, NotFoun
 from app.core.security import hash_password
 from app.models.rbac import Permission, Role, User
 from app.repositories.rbac_repo import RbacRepository
+from app.repositories.refresh_token_repo import RefreshTokenRepository
 from app.schemas.rbac import (
     AdminResetPasswordRequest,
     RoleAssignPermissionsRequest,
@@ -22,6 +23,7 @@ class RbacService:
     def __init__(self, db: Session) -> None:
         self.db = db
         self.repo = RbacRepository(db)
+        self.token_repo = RefreshTokenRepository(db)
         self.audit = AuditService(db)
 
     # ---------------- Users ----------------
@@ -138,6 +140,8 @@ class RbacService:
             raise AppException("不允许禁用超级管理员账号", code=40011)
 
         user.is_active = payload.is_active
+        if not payload.is_active:
+            self.token_repo.revoke_all_for_user(user.id)
         action_text = "启用用户" if payload.is_active else "禁用用户"
         self.audit.record(
             module="用户管理",
@@ -162,6 +166,7 @@ class RbacService:
     ) -> None:
         user = self.get_user(user_id)
         user.password_hash = hash_password(payload.new_password)
+        self.token_repo.revoke_all_for_user(user.id)
         self.audit.record(
             module="用户管理",
             action=f"重置用户密码: {user.username}",

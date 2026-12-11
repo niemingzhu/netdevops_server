@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import zipfile
 
 import openpyxl
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.models.audit import ImportTask
+from app.repositories.import_task_repo import ImportTaskRepository
+from app.services.excel_service import ExcelService
 from app.tests.conftest import login_and_get_headers
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -275,3 +282,234 @@ def test_export_filtering_formatting_and_formula_injection_protection(
     wb_all = openpyxl.load_workbook(BytesIO(exp_all.content))
     ws_all = wb_all.active
     assert ws_all.max_row == 3  # 1 行表头 + 2 台设备
+
+
+def test_import_task_operator_isolation_and_manage_all_permission(client: TestClient) -> None:
+    admin_headers = login_and_get_headers(client, "admin", "Admin@123456")
+
+    perms = client.get("/api/v1/roles/permissions", headers=admin_headers).json()["data"]
+    perm_id_map = {p["code"]: p["id"] for p in perms}
+    assert "import:manage_all" in perm_id_map
+
+    # 创建仅含 device:import 的角色与含 import:manage_all 的角色
+    role_imp = client.post(
+        "/api/v1/roles",
+        headers=admin_headers,
+        json={
+            "code": "only_importer",
+            "name": "普通导入员",
+            "permission_ids": [perm_id_map["device:import"], perm_id_map["device:read"]],
+        },
+    ).json()["data"]["id"]
+
+    role_mgr = client.post(
+        "/api/v1/roles",
+        headers=admin_headers,
+        json={
+            "code": "import_manager",
+            "name": "导入任务主管",
+            "permission_ids": [
+                perm_id_map["device:import"],
+                perm_id_map["import:manage_all"],
+                perm_id_map["device:read"],
+            ],
+        },
+    ).json()["data"]["id"]
+
+    for uname, rname, rid in [
+        ("imp_user_a", "导入员A", role_imp),
+        ("imp_user_b", "导入员B", role_imp),
+        ("imp_mgr", "导入主管", role_mgr),
+    ]:
+        r = client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": uname,
+                "password": "ImpUser@12345",
+                "real_name": rname,
+                "role_ids": [rid],
+            },
+        )
+        assert r.status_code == 200, r.text
+
+    headers_a = login_and_get_headers(client, "imp_user_a", "ImpUser@12345")
+    headers_b = login_and_get_headers(client, "imp_user_b", "ImpUser@12345")
+    headers_mgr = login_and_get_headers(client, "imp_mgr", "ImpUser@12345")
+
+    # 导入员 A 上传预检（含 1 条错误以便测试错误报告权限隔离）
+    excel_bytes = _build_xlsx(
+        ["设备名称*", "管理IP*", "设备厂商*", "设备型号*", "设备类型*"],
+        [
+            ["ISO-SW01", "10.77.0.1", "Huawei", "S5735", "switch"],
+            ["ISO-BAD", "999.1.1.1", "Huawei", "S5735", "switch"],
+        ],
+    )
+    prev_a = client.post(
+        "/api/v1/import-export/preview",
+        headers=headers_a,
+        files={"file": ("iso_a.xlsx", excel_bytes, XLSX_MIME)},
+    )
+    assert prev_a.status_code == 200
+    task_no = prev_a.json()["data"]["task_no"]
+
+    # 导入员 B 无法看到、查看详情、下载错误报告或确认导入员 A 的任务
+    list_b = client.get("/api/v1/import-export/tasks", headers=headers_b)
+    assert list_b.status_code == 200
+    assert list_b.json()["data"]["total"] == 0
+    assert client.get(f"/api/v1/import-export/tasks/{task_no}", headers=headers_b).status_code == 403
+    assert (
+        client.get(f"/api/v1/import-export/tasks/{task_no}/error-report", headers=headers_b).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/import-export/confirm",
+            headers=headers_b,
+            json={"task_no": task_no, "duplicate_strategy": "skip"},
+        ).status_code
+        == 403
+    )
+
+    # 拥有 import:manage_all 的主管可以查看任务列表、详情并下载错误报告
+    list_mgr = client.get("/api/v1/import-export/tasks", headers=headers_mgr)
+    assert list_mgr.status_code == 200
+    assert list_mgr.json()["data"]["total"] == 1
+    assert client.get(f"/api/v1/import-export/tasks/{task_no}", headers=headers_mgr).status_code == 200
+    assert (
+        client.get(f"/api/v1/import-export/tasks/{task_no}/error-report", headers=headers_mgr).status_code
+        == 200
+    )
+
+
+def test_import_atomic_processing_lock_and_staging_expiration(
+    client: TestClient, db_session: Session
+) -> None:
+    admin_headers = login_and_get_headers(client, "admin", "Admin@123456")
+    valid_bytes = _build_xlsx(
+        ["设备名称*", "管理IP*", "设备厂商*", "设备型号*", "设备类型*"],
+        [["ATOM-SW01", "10.78.0.1", "H3C", "S6850", "switch"]],
+    )
+
+    # 1. 原子状态抢占保护：已处于 processing 时拒绝并发确认 (409)
+    prev1 = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("atom1.xlsx", valid_bytes, XLSX_MIME)},
+    )
+    assert prev1.status_code == 200
+    task_no1 = prev1.json()["data"]["task_no"]
+
+    repo = ImportTaskRepository(db_session)
+    assert repo.claim_for_processing(task_no1, "skip") == 1
+    db_session.commit()
+    assert repo.claim_for_processing(task_no1, "skip") == 0
+
+    dup_confirm = client.post(
+        "/api/v1/import-export/confirm",
+        headers=admin_headers,
+        json={"task_no": task_no1, "duplicate_strategy": "skip"},
+    )
+    assert dup_confirm.status_code == 409
+
+    # 2. 暂存过期拦截：超过 expires_at 后确认应返回 40050 并标记 expired + 清空 staging_data
+    prev2 = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("atom2.xlsx", valid_bytes, XLSX_MIME)},
+    )
+    task_no2 = prev2.json()["data"]["task_no"]
+    task2 = db_session.query(ImportTask).filter(ImportTask.task_no == task_no2).one()
+    task2.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    db_session.commit()
+
+    expired_resp = client.post(
+        "/api/v1/import-export/confirm",
+        headers=admin_headers,
+        json={"task_no": task_no2, "duplicate_strategy": "skip"},
+    )
+    assert expired_resp.status_code == 400
+    assert expired_resp.json()["code"] == 40050
+
+    db_session.refresh(task2)
+    assert task2.status == "expired"
+    assert task2.staging_data is None
+
+    # 3. 批量过期清理机制验证
+    prev3 = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("atom3.xlsx", valid_bytes, XLSX_MIME)},
+    )
+    task_no3 = prev3.json()["data"]["task_no"]
+    task3 = db_session.query(ImportTask).filter(ImportTask.task_no == task_no3).one()
+    task3.expires_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    db_session.commit()
+
+    cleaned = ExcelService(db_session).cleanup_expired_tasks()
+    assert cleaned >= 1
+    db_session.refresh(task3)
+    assert task3.status == "expired"
+    assert task3.staging_data is None
+
+
+def test_import_upload_guards_and_cursor_streaming_export(
+    client: TestClient, monkeypatch
+) -> None:
+    admin_headers = login_and_get_headers(client, "admin", "Admin@123456")
+
+    # 1. 非法/损坏的 ZIP 结构 -> 400 (code=40043)
+    bad_zip = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("corrupt.xlsx", b"not-a-valid-zip-content", XLSX_MIME)},
+    )
+    assert bad_zip.status_code == 400
+    assert bad_zip.json()["code"] == 40043
+
+    # 2. ZIP 路径遍历载荷 -> 400 (code=40043)
+    traversal_buf = BytesIO()
+    with zipfile.ZipFile(traversal_buf, "w") as zf:
+        zf.writestr("../evil.xml", "<x/>")
+    trav_resp = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("traversal.xlsx", traversal_buf.getvalue(), XLSX_MIME)},
+    )
+    assert trav_resp.status_code == 400
+    assert trav_resp.json()["code"] == 40043
+
+    # 3. 分块大小限制：临时调低限制触发 413 (code=40042)
+    monkeypatch.setattr(settings, "EXCEL_MAX_FILE_SIZE_MB", 1)
+    oversized = b"A" * (1024 * 1024 + 128)
+    too_large = client.post(
+        "/api/v1/import-export/preview",
+        headers=admin_headers,
+        files={"file": ("huge.xlsx", oversized, XLSX_MIME)},
+    )
+    assert too_large.status_code == 413
+    assert too_large.json()["code"] == 40042
+
+    # 4. 游标分批流式导出：写入 5 台设备并将批次大小设为 2，验证跨批次完整导出
+    for i in range(1, 6):
+        r = client.post(
+            "/api/v1/devices",
+            headers=admin_headers,
+            json={
+                "hostname": f"CURSOR-SW0{i}",
+                "management_ip": f"10.66.0.{i}",
+                "vendor": "Huawei",
+                "model": "S5735",
+                "device_type": "switch",
+            },
+        )
+        assert r.status_code == 200
+
+    monkeypatch.setattr(settings, "EXCEL_EXPORT_BATCH_SIZE", 2)
+    exp_resp = client.post("/api/v1/import-export/export", headers=admin_headers, json={})
+    assert exp_resp.status_code == 200
+    wb = openpyxl.load_workbook(BytesIO(exp_resp.content))
+    ws = wb.active
+    assert ws.max_row == 6  # 1 表头 + 5 台设备
+    exported_hosts = [ws.cell(row=r, column=1).value for r in range(2, 7)]
+    assert exported_hosts == [f"CURSOR-SW0{i}" for i in range(5, 0, -1)]

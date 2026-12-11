@@ -16,7 +16,7 @@ export const authApi = {
     unwrapResponse(apiClient.post<ApiResponse<TokenResponse>>('/auth/login', payload)),
 
   logout: () =>
-    unwrapResponse(apiClient.post<ApiResponse<null>>('/auth/logout')),
+    unwrapResponse(apiClient.post<ApiResponse<null>>('/auth/logout', {})),
 
   getMe: () =>
     unwrapResponse(apiClient.get<ApiResponse<CurrentUser>>('/auth/me')),

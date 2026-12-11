@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.captcha import captcha_store
+from app.core.rate_limiter import login_rate_limiter
 from app.core.security import hash_password
 from app.db.base import Base
 from app.db.session import get_db
@@ -84,6 +85,7 @@ def db_session() -> Generator[Session, None, None]:
 
 @pytest.fixture()
 def client(db_session: Session) -> Generator[TestClient, None, None]:
+    login_rate_limiter.reset_all()
     def _override_get_db() -> Generator[Session, None, None]:
         yield db_session
 
@@ -91,6 +93,7 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+    login_rate_limiter.reset_all()
 
 
 def fetch_valid_captcha(client: TestClient) -> tuple[str, str]:

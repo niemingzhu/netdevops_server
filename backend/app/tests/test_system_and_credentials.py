@@ -180,6 +180,11 @@ def test_encrypted_credentials_masking_and_protection(
     assert client.delete(f"/api/v1/credentials/{cred_id}", headers=admin_headers).status_code == 400
 
     # 解绑后可软删除
-    client.put(f"/api/v1/devices/{dev_id}", headers=admin_headers, json={"credential_id": None})
+    unbind_resp = client.put(
+        f"/api/v1/devices/{dev_id}",
+        headers=admin_headers,
+        json={"credential_id": None, "version": 1},
+    )
+    assert unbind_resp.status_code == 200
     assert client.delete(f"/api/v1/credentials/{cred_id}", headers=admin_headers).status_code == 200
     assert client.get(f"/api/v1/credentials/{cred_id}", headers=admin_headers).status_code == 404

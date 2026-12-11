@@ -12,6 +12,7 @@ class PermCode:
     DEVICE_UPDATE = "device:update"
     DEVICE_DELETE = "device:delete"
     DEVICE_IMPORT = "device:import"
+    IMPORT_MANAGE_ALL = "import:manage_all"
     DEVICE_EXPORT = "device:export"
     USER_MANAGE = "user:manage"
     ROLE_MANAGE = "role:manage"

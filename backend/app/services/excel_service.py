@@ -1,19 +1,27 @@
 from __future__ import annotations
 
-import json
-from datetime import date, datetime, timezone
+import logging
+import time
+import zipfile
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import openpyxl
-import pandas as pd
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.exception_handlers import AppException, NotFoundException
+from app.core.exception_handlers import (
+    AppException,
+    ConflictException,
+    ForbiddenException,
+    NotFoundException,
+)
+from app.core.permissions import PermCode, user_has_permissions
 from app.models.audit import AssetChangeLog, ImportTask
 from app.models.device import NetworkDevice
 from app.models.organization import Dictionary
@@ -42,7 +50,15 @@ from app.utils.excel_helper import (
     validate_ip_str,
 )
 
+logger = logging.getLogger("netops.excel")
 STAGING_DIR = Path("storage/import_staging")
+MAX_ZIP_ENTRIES = 200
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class ExcelService:
@@ -51,6 +67,38 @@ class ExcelService:
         self.device_repo = DeviceRepository(db)
         self.task_repo = ImportTaskRepository(db)
         self.audit = AuditService(db)
+
+    def _can_manage_all_tasks(self, operator: User) -> bool:
+        return user_has_permissions(operator, (PermCode.IMPORT_MANAGE_ALL,))
+
+    def _assert_task_access(self, task: ImportTask, operator: User) -> None:
+        if self._can_manage_all_tasks(operator):
+            return
+        if task.operator_id != operator.id:
+            raise ForbiddenException("无权访问或操作其他用户创建的导入任务")
+
+    def cleanup_expired_tasks(self) -> int:
+        """
+        清理过期预检任务（默认超过 24 小时）：
+        1. 数据库中标记为 expired 并清空 staging_data
+        2. 清理历史遗留在本地 storage/import_staging 目录的过期暂存文件
+        """
+        now = datetime.now(timezone.utc)
+        expired_count = self.task_repo.mark_expired_tasks(now=now)
+        if expired_count > 0:
+            self.db.commit()
+
+        # 顺带清理历史本地遗留的暂存 JSON 文件
+        if STAGING_DIR.exists():
+            ttl_sec = settings.IMPORT_STAGING_TTL_HOURS * 3600
+            now_ts = time.time()
+            for file_path in STAGING_DIR.glob("*.json"):
+                try:
+                    if now_ts - file_path.stat().st_mtime >= ttl_sec:
+                        file_path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        return expired_count
 
     def _get_dict_options(self) -> dict[str, list[str]]:
         rows = self.db.scalars(
@@ -66,10 +114,40 @@ class ExcelService:
     def generate_template(self) -> bytes:
         return build_device_template_bytes(self._get_dict_options())
 
+    def _validate_zip_safety(self, file_bytes: bytes) -> None:
+        """校验 .xlsx (ZIP) 结构完整性、路径遍历与解压总大小，防范 ZIP 炸弹"""
+        max_uncompressed = settings.EXCEL_MAX_UNCOMPRESSED_MB * 1024 * 1024
+        try:
+            with zipfile.ZipFile(BytesIO(file_bytes), "r") as zf:
+                infos = zf.infolist()
+                if not infos:
+                    raise AppException("Excel 文件结构为空", code=40043)
+                if len(infos) > MAX_ZIP_ENTRIES:
+                    raise AppException(
+                        f"Excel 内部压缩条目数 ({len(infos)}) 超过安全限制 ({MAX_ZIP_ENTRIES})",
+                        code=40043,
+                    )
+                total_uncompressed = 0
+                for info in infos:
+                    if info.filename.startswith("/") or ".." in Path(info.filename).parts:
+                        raise AppException("检测到非法压缩路径，文件已拒绝", code=40043)
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > max_uncompressed:
+                        raise AppException(
+                            f"Excel 解压后大小超过安全限制（最大允许 {settings.EXCEL_MAX_UNCOMPRESSED_MB} MB）",
+                            code=40042,
+                        )
+        except AppException:
+            raise
+        except zipfile.BadZipFile as exc:
+            raise AppException("上传文件不是有效的 .xlsx (ZIP) 格式或文件已损坏", code=40043) from exc
+
     def _validate_upload_and_parse(
         self, file_name: str, file_bytes: bytes
     ) -> list[tuple[int, dict[str, Any]]]:
-        """校验文件后缀、大小、工作表、表头与最大行数，返回 [(excel_row_num, raw_dict), ...]"""
+        """校验文件后缀、大小、ZIP 安全、工作表数量、表头、最大行数与解析超时，流式读取行数据"""
+        start_monotonic = time.monotonic()
+
         if not file_name or not file_name.lower().endswith(".xlsx"):
             raise AppException("仅支持 .xlsx 格式的 Excel 文件", code=40040)
 
@@ -80,60 +158,78 @@ class ExcelService:
             raise AppException(
                 f"文件大小超过限制（最大允许 {settings.EXCEL_MAX_FILE_SIZE_MB} MB）",
                 code=40042,
+                status_code=413,
             )
+
+        self._validate_zip_safety(file_bytes)
 
         try:
             wb = openpyxl.load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
         except Exception as exc:
             raise AppException(f"无法解析 Excel 文件，请确认文件未损坏: {exc}", code=40043) from exc
 
-        sheet_names = [s for s in wb.sheetnames if not s.startswith("_") and s != "填表说明"]
-        wb.close()
-        if not sheet_names:
-            raise AppException("Excel 文件中未找到有效的数据工作表", code=40044)
-
-        target_sheet = sheet_names[0]
         try:
-            df = pd.read_excel(BytesIO(file_bytes), sheet_name=target_sheet, engine="openpyxl", dtype=object)
-        except Exception as exc:
-            raise AppException(f"读取工作表 '{target_sheet}' 失败: {exc}", code=40045) from exc
+            if len(wb.sheetnames) > settings.EXCEL_MAX_SHEETS:
+                raise AppException(
+                    f"Excel 工作表数量 ({len(wb.sheetnames)}) 超过系统限制 ({settings.EXCEL_MAX_SHEETS})",
+                    code=40044,
+                )
 
-        if df.empty:
-            raise AppException("Excel 数据工作表中没有任何数据行", code=40046)
+            sheet_names = [s for s in wb.sheetnames if not s.startswith("_") and s != "填表说明"]
+            if not sheet_names:
+                raise AppException("Excel 文件中未找到有效的数据工作表", code=40044)
 
-        if len(df) > settings.EXCEL_MAX_IMPORT_ROWS:
-            raise AppException(
-                f"单次导入行数 ({len(df)}) 超过系统限制 ({settings.EXCEL_MAX_IMPORT_ROWS} 行)",
-                code=40047,
-            )
+            ws = wb[sheet_names[0]]
+            row_iter = ws.iter_rows(values_only=True)
+            header_row = next(row_iter, None)
+            if not header_row:
+                raise AppException("Excel 数据工作表中没有任何数据行", code=40046)
 
-        # 表头映射与必填列检查
-        mapped_cols: dict[str, str] = {}
-        for raw_col in df.columns:
-            col_name = str(raw_col).strip()
-            if col_name in HEADER_TO_FIELD:
-                mapped_cols[raw_col] = HEADER_TO_FIELD[col_name]
+            mapped_cols: dict[int, str] = {}
+            for col_idx, raw_col in enumerate(header_row):
+                if raw_col is None:
+                    continue
+                col_name = str(raw_col).strip()
+                if col_name in HEADER_TO_FIELD:
+                    mapped_cols[col_idx] = HEADER_TO_FIELD[col_name]
 
-        present_fields = set(mapped_cols.values())
-        missing_required = [f for f in REQUIRED_FIELDS if f not in present_fields]
-        if missing_required:
-            missing_labels = [FIELD_TO_HEADER.get(f, f) for f in missing_required]
-            raise AppException(
-                f"Excel 缺少必填表头列: {', '.join(missing_labels)}",
-                code=40048,
-            )
+            present_fields = set(mapped_cols.values())
+            missing_required = [f for f in REQUIRED_FIELDS if f not in present_fields]
+            if missing_required:
+                missing_labels = [FIELD_TO_HEADER.get(f, f) for f in missing_required]
+                raise AppException(
+                    f"Excel 缺少必填表头列: {', '.join(missing_labels)}",
+                    code=40048,
+                )
 
-        rows: list[tuple[int, dict[str, Any]]] = []
-        for idx, record in enumerate(df.to_dict(orient="records"), start=2):
-            normalized: dict[str, Any] = {}
-            has_any_value = False
-            for raw_col, field in mapped_cols.items():
-                val = record.get(raw_col)
-                if clean_cell_str(val) is not None or isinstance(val, (date, datetime)):
-                    has_any_value = True
-                normalized[field] = val
-            if has_any_value:
-                rows.append((idx, normalized))
+            rows: list[tuple[int, dict[str, Any]]] = []
+            max_rows = settings.EXCEL_MAX_IMPORT_ROWS
+            max_parse_sec = settings.EXCEL_MAX_PARSE_SECONDS
+
+            for row_num, raw_values in enumerate(row_iter, start=2):
+                if (row_num & 0x7F) == 0 and (time.monotonic() - start_monotonic) > max_parse_sec:
+                    raise AppException(
+                        f"Excel 解析耗时超过系统限制 ({max_parse_sec} 秒)，请拆分文件后重试",
+                        code=40045,
+                    )
+
+                normalized: dict[str, Any] = {}
+                has_any_value = False
+                for col_idx, field in mapped_cols.items():
+                    val = raw_values[col_idx] if col_idx < len(raw_values) else None
+                    if clean_cell_str(val) is not None or isinstance(val, (date, datetime)):
+                        has_any_value = True
+                    normalized[field] = val
+
+                if has_any_value:
+                    if len(rows) >= max_rows:
+                        raise AppException(
+                            f"单次导入有效数据行数超过系统限制 ({max_rows} 行)",
+                            code=40047,
+                        )
+                    rows.append((row_num, normalized))
+        finally:
+            wb.close()
 
         if not rows:
             raise AppException("Excel 工作表中不包含有效的非空数据行", code=40046)
@@ -145,17 +241,7 @@ class ExcelService:
     ) -> tuple[list[dict[str, Any]], list[ImportRowError]]:
         """
         逐行校验字段格式、文件内查重与数据库查重。
-        返回: (parsed_entries, errors)
-        每个 parsed_entry 结构:
-        {
-            "row": int,
-            "data": dict[str, Any],
-            "status": "valid" | "db_duplicate" | "invalid",
-            "db_conflict_fields": list[str],
-            "errors": list[dict],
-        }
         """
-        # 一次性预加载数据库中活跃设备的唯一键，避免 N+1 查询
         active_devices = self.db.execute(
             select(
                 NetworkDevice.id,
@@ -178,7 +264,6 @@ class ExcelService:
 
         for row_num, raw in raw_rows:
             row_errors: list[ImportRowError] = []
-            cleaned: dict[str, Any] = {}
 
             hostname = clean_cell_str(raw.get("hostname"))
             mgmt_ip_raw = clean_cell_str(raw.get("management_ip"))
@@ -186,7 +271,6 @@ class ExcelService:
             model = clean_cell_str(raw.get("model"))
             device_type = clean_cell_str(raw.get("device_type"))
 
-            # 1. 必填字段校验
             req_vals = {
                 "hostname": hostname,
                 "management_ip": mgmt_ip_raw,
@@ -207,7 +291,6 @@ class ExcelService:
                         )
                     )
 
-            # 2. IP 格式校验
             mgmt_ip: str | None = None
             if mgmt_ip_raw:
                 mgmt_ip, ip_err = validate_ip_str(mgmt_ip_raw)
@@ -223,7 +306,6 @@ class ExcelService:
                         )
                     )
 
-            # 3. 端口与日期校验
             port, port_err = parse_excel_port(raw.get("management_port"), default=22)
             if port_err:
                 row_errors.append(
@@ -265,7 +347,6 @@ class ExcelService:
 
             sn = clean_cell_str(raw.get("serial_number"))
 
-            # 4. 文件内部重复检查
             if hostname:
                 if hostname in seen_hosts:
                     row_errors.append(
@@ -311,7 +392,6 @@ class ExcelService:
                 else:
                     seen_sns[sn] = row_num
 
-            # 5. 数据库已有资产重复检查
             db_conflict_fields: list[str] = []
             db_dup_errors: list[ImportRowError] = []
             if hostname and hostname in db_host_map:
@@ -401,10 +481,6 @@ class ExcelService:
 
         return parsed_entries, all_errors
 
-    def _staging_path(self, task_no: str) -> Path:
-        STAGING_DIR.mkdir(parents=True, exist_ok=True)
-        return STAGING_DIR / f"{task_no}.json"
-
     def preview_import(
         self,
         *,
@@ -413,7 +489,9 @@ class ExcelService:
         operator: User,
         client_ip: str | None = None,
     ) -> ImportPreviewResponse:
-        """预检查阶段：完整校验但不写入 network_devices，生成暂存任务供确认"""
+        """预检查阶段：完整校验但不写入 network_devices，将暂存数据存入数据库供多实例共享确认"""
+        self.cleanup_expired_tasks()
+
         raw_rows = self._validate_upload_and_parse(file_name, file_bytes)
         parsed_entries, errors = self._validate_rows_against_db(raw_rows)
 
@@ -421,10 +499,9 @@ class ExcelService:
         dup_entries = [e for e in parsed_entries if e["status"] == "db_duplicate"]
         invalid_entries = [e for e in parsed_entries if e["status"] == "invalid"]
 
-        task_no = f"IMP-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6].upper()}"
-        self._staging_path(task_no).write_text(
-            json.dumps(parsed_entries, ensure_ascii=False), encoding="utf-8"
-        )
+        now = datetime.now(timezone.utc)
+        task_no = f"IMP-{now.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6].upper()}"
+        expires_at = now + timedelta(hours=settings.IMPORT_STAGING_TTL_HOURS)
 
         task = ImportTask(
             task_no=task_no,
@@ -436,9 +513,11 @@ class ExcelService:
             success_rows=0,
             failed_rows=len(invalid_entries) + len(dup_entries),
             error_details=[e.model_dump() for e in errors] if errors else None,
+            staging_data=parsed_entries,
+            expires_at=expires_at,
             operator_id=operator.id,
             operator_name=operator.real_name,
-            started_at=datetime.now(timezone.utc),
+            started_at=now,
         )
         self.task_repo.create(task)
         self.audit.record(
@@ -479,236 +558,284 @@ class ExcelService:
         operator: User,
         client_ip: str | None = None,
     ) -> ImportConfirmResponse:
-        """用户确认后正式执行导入，支持 skip / update / reject 三种重复策略"""
+        """用户确认后通过数据库原子状态抢占执行导入，防止并发重复确认与跨用户越权"""
         task = self.task_repo.get_by_task_no(payload.task_no)
         if not task:
             raise NotFoundException(f"导入任务不存在: {payload.task_no}")
+
+        # 1. 操作人隔离校验
+        self._assert_task_access(task, operator)
+
+        # 2. 检查暂存过期状态
+        now = datetime.now(timezone.utc)
+        if task.status == "previewed" and task.expires_at and _as_utc(task.expires_at) <= now:
+            task.status = "expired"
+            task.staging_data = None
+            task.finished_at = now
+            self.db.commit()
+            raise AppException("预检任务已过期，请重新上传文件预检", code=40050)
+
         if task.status != "previewed":
+            if task.status == "processing":
+                raise ConflictException("该导入任务正在执行中，请勿重复提交")
             raise AppException(f"导入任务当前状态为 '{task.status}'，不可重复确认", code=40049)
 
-        staging_file = self._staging_path(payload.task_no)
-        if not staging_file.exists():
+        if not task.staging_data:
+            task.status = "expired"
+            task.finished_at = now
+            self.db.commit()
             raise AppException("预检暂存数据已过期或丢失，请重新上传文件预检", code=40050)
 
-        parsed_entries: list[dict[str, Any]] = json.loads(staging_file.read_text(encoding="utf-8"))
+        parsed_entries: list[dict[str, Any]] = list(task.staging_data)
         strategy = payload.duplicate_strategy
-        task.import_mode = strategy
 
-        final_errors: list[ImportRowError] = []
-        for entry in parsed_entries:
-            if entry["status"] == "invalid":
-                for err in entry.get("errors", []):
-                    final_errors.append(ImportRowError(**err))
+        # 3. 原子状态抢占：UPDATE import_tasks SET status='processing' WHERE task_no=:no AND status='previewed'
+        claimed = self.task_repo.claim_for_processing(payload.task_no, strategy)
+        self.db.commit()
+        if claimed == 0:
+            raise ConflictException("该导入任务正在执行或已被处理，不可重复确认")
 
-        # reject 策略：存在任何校验错误或数据库重复则整批拒绝
-        if strategy == "reject":
-            has_dup = any(e["status"] == "db_duplicate" for e in parsed_entries)
-            if final_errors or has_dup:
-                for entry in parsed_entries:
-                    if entry["status"] == "db_duplicate":
-                        for err in entry.get("errors", []):
-                            final_errors.append(ImportRowError(**err))
-                task.status = "failed"
-                task.success_rows = 0
-                task.failed_rows = len(
-                    [e for e in parsed_entries if e["status"] in {"invalid", "db_duplicate"}]
-                )
-                task.error_details = [e.model_dump() for e in final_errors]
-                task.finished_at = datetime.now(timezone.utc)
-                self.audit.record(
-                    module="Excel导入",
-                    action=f"确认导入被整批拒绝: {task.task_no}",
-                    http_method="POST",
-                    request_path="/api/v1/import-export/confirm",
-                    user_id=operator.id,
-                    username=operator.username,
-                    client_ip=client_ip,
-                    request_params=payload.model_dump(),
-                    status_code=200,
-                    is_success=False,
-                    error_message="存在校验失败或重复数据，按 reject 策略整批拒绝",
-                )
-                self.db.commit()
-                staging_file.unlink(missing_ok=True)
-                return ImportConfirmResponse(
-                    task_no=task.task_no,
-                    status=task.status,
-                    import_mode=strategy,
-                    total_rows=task.total_rows,
-                    created_rows=0,
-                    updated_rows=0,
-                    skipped_rows=0,
-                    failed_rows=task.failed_rows,
-                    has_error_report=bool(final_errors),
-                    errors=final_errors,
-                )
+        # 重新加载已抢占的任务对象
+        task = self.task_repo.get_by_task_no(payload.task_no)
+        assert task is not None
 
-        created_rows = 0
-        updated_rows = 0
-        skipped_rows = 0
-        failed_rows = len([e for e in parsed_entries if e["status"] == "invalid"])
-        reason = payload.change_reason or f"Excel 批量导入 ({task.task_no})"
+        try:
+            final_errors: list[ImportRowError] = []
+            for entry in parsed_entries:
+                if entry["status"] == "invalid":
+                    for err in entry.get("errors", []):
+                        final_errors.append(ImportRowError(**err))
 
-        for entry in parsed_entries:
-            if entry["status"] == "invalid":
-                continue
-
-            row_num = entry["row"]
-            row_data = self._hydrate_dates(entry["data"])
-
-            # 实时查询数据库防止预检与确认之间发生并发变更
-            by_host = self.device_repo.get_active_by_hostname(row_data["hostname"])
-            by_ip = self.device_repo.get_active_by_ip(row_data["management_ip"])
-            by_sn = (
-                self.device_repo.get_active_by_sn(row_data["serial_number"])
-                if row_data.get("serial_number")
-                else None
-            )
-            matched_devices = {d.id: d for d in (by_host, by_ip, by_sn) if d is not None}
-
-            if not matched_devices:
-                device = NetworkDevice(**row_data)
-                self.device_repo.create(device)
-                self.device_repo.add_change_log(
-                    AssetChangeLog(
-                        device_id=device.id,
-                        device_hostname=device.hostname,
-                        device_ip=device.management_ip,
-                        change_type="IMPORT",
-                        changed_fields=[k for k, v in _snapshot_device(device).items() if v is not None],
-                        before_data=None,
-                        after_data=_snapshot_device(device),
-                        change_reason=reason,
-                        operator_id=operator.id,
-                        operator_name=operator.real_name,
+            # reject 策略：存在任何校验错误或数据库重复则整批拒绝
+            if strategy == "reject":
+                has_dup = any(e["status"] == "db_duplicate" for e in parsed_entries)
+                if final_errors or has_dup:
+                    for entry in parsed_entries:
+                        if entry["status"] == "db_duplicate":
+                            for err in entry.get("errors", []):
+                                final_errors.append(ImportRowError(**err))
+                    task.status = "failed"
+                    task.success_rows = 0
+                    task.failed_rows = len(
+                        [e for e in parsed_entries if e["status"] in {"invalid", "db_duplicate"}]
                     )
-                )
-                created_rows += 1
-                continue
-
-            # 命中已有数据库资产
-            if strategy == "skip":
-                skipped_rows += 1
-                final_errors.append(
-                    ImportRowError(
-                        row=row_num,
-                        hostname=row_data["hostname"],
-                        management_ip=row_data["management_ip"],
-                        field="设备名称/管理IP",
-                        error_type="db_duplicate",
-                        message="数据库中已存在相同资产，已按 skip 策略跳过",
+                    task.error_details = [e.model_dump() for e in final_errors]
+                    task.staging_data = None
+                    task.finished_at = datetime.now(timezone.utc)
+                    self.audit.record(
+                        module="Excel导入",
+                        action=f"确认导入被整批拒绝: {task.task_no}",
+                        http_method="POST",
+                        request_path="/api/v1/import-export/confirm",
+                        user_id=operator.id,
+                        username=operator.username,
+                        client_ip=client_ip,
+                        request_params=payload.model_dump(),
+                        status_code=200,
+                        is_success=False,
+                        error_message="存在校验失败或重复数据，按 reject 策略整批拒绝",
                     )
-                )
-                continue
+                    self.db.commit()
+                    return ImportConfirmResponse(
+                        task_no=task.task_no,
+                        status=task.status,
+                        import_mode=strategy,
+                        total_rows=task.total_rows,
+                        created_rows=0,
+                        updated_rows=0,
+                        skipped_rows=0,
+                        failed_rows=task.failed_rows,
+                        has_error_report=bool(final_errors),
+                        errors=final_errors,
+                    )
 
-            if strategy == "update":
-                if len(matched_devices) > 1:
-                    failed_rows += 1
+            created_rows = 0
+            updated_rows = 0
+            skipped_rows = 0
+            failed_rows = len([e for e in parsed_entries if e["status"] == "invalid"])
+            reason = payload.change_reason or f"Excel 批量导入 ({task.task_no})"
+
+            for entry in parsed_entries:
+                if entry["status"] == "invalid":
+                    continue
+
+                row_num = entry["row"]
+                row_data = self._hydrate_dates(entry["data"])
+
+                by_host = self.device_repo.get_active_by_hostname(row_data["hostname"])
+                by_ip = self.device_repo.get_active_by_ip(row_data["management_ip"])
+                by_sn = (
+                    self.device_repo.get_active_by_sn(row_data["serial_number"])
+                    if row_data.get("serial_number")
+                    else None
+                )
+                matched_devices = {d.id: d for d in (by_host, by_ip, by_sn) if d is not None}
+
+                if not matched_devices:
+                    device = NetworkDevice(**row_data)
+                    self.device_repo.create(device)
+                    self.device_repo.add_change_log(
+                        AssetChangeLog(
+                            device_id=device.id,
+                            device_hostname=device.hostname,
+                            device_ip=device.management_ip,
+                            change_type="IMPORT",
+                            changed_fields=[k for k, v in _snapshot_device(device).items() if v is not None],
+                            before_data=None,
+                            after_data=_snapshot_device(device),
+                            change_reason=reason,
+                            operator_id=operator.id,
+                            operator_name=operator.real_name,
+                        )
+                    )
+                    created_rows += 1
+                    continue
+
+                if strategy == "skip":
+                    skipped_rows += 1
                     final_errors.append(
                         ImportRowError(
                             row=row_num,
                             hostname=row_data["hostname"],
                             management_ip=row_data["management_ip"],
-                            field="设备名称/管理IP/序列号",
+                            field="设备名称/管理IP",
                             error_type="db_duplicate",
-                            message="该行唯一键分别命中多台不同的已有设备，无法自动更新",
+                            message="数据库中已存在相同资产，已按 skip 策略跳过",
                         )
                     )
                     continue
 
-                target = next(iter(matched_devices.values()))
-                before_snapshot = _snapshot_device(target)
-                changed_fields: list[str] = []
-                before_diff: dict[str, Any] = {}
-                after_diff: dict[str, Any] = {}
-
-                for field, new_val in row_data.items():
-                    if new_val is None:
-                        continue
-                    old_val = getattr(target, field)
-                    if old_val != new_val:
-                        setattr(target, field, new_val)
-                        if field in TRACKED_DEVICE_FIELDS:
-                            changed_fields.append(field)
-                            before_diff[field] = before_snapshot[field]
-                            after_diff[field] = _to_json_safe(new_val)
-
-                if changed_fields:
-                    target.version += 1
-                    self.device_repo.add_change_log(
-                        AssetChangeLog(
-                            device_id=target.id,
-                            device_hostname=target.hostname,
-                            device_ip=target.management_ip,
-                            change_type="IMPORT",
-                            changed_fields=changed_fields,
-                            before_data=before_diff,
-                            after_data=after_diff,
-                            change_reason=f"{reason} (覆盖更新)",
-                            operator_id=operator.id,
-                            operator_name=operator.real_name,
+                if strategy == "update":
+                    if len(matched_devices) > 1:
+                        failed_rows += 1
+                        final_errors.append(
+                            ImportRowError(
+                                row=row_num,
+                                hostname=row_data["hostname"],
+                                management_ip=row_data["management_ip"],
+                                field="设备名称/管理IP/序列号",
+                                error_type="db_duplicate",
+                                message="该行唯一键分别命中多台不同的已有设备，无法自动更新",
+                            )
                         )
-                    )
-                updated_rows += 1
+                        continue
 
-        task.status = "completed"
-        task.success_rows = created_rows + updated_rows
-        task.failed_rows = failed_rows
-        task.error_details = [e.model_dump() for e in final_errors] if final_errors else None
-        task.finished_at = datetime.now(timezone.utc)
+                    target = next(iter(matched_devices.values()))
+                    before_snapshot = _snapshot_device(target)
+                    changed_fields: list[str] = []
+                    before_diff: dict[str, Any] = {}
+                    after_diff: dict[str, Any] = {}
 
-        self.audit.record(
-            module="Excel导入",
-            action=(
-                f"完成设备批量导入: {task.task_no} "
-                f"(新增 {created_rows} / 更新 {updated_rows} / 跳过 {skipped_rows} / 失败 {failed_rows})"
-            ),
-            http_method="POST",
-            request_path="/api/v1/import-export/confirm",
-            user_id=operator.id,
-            username=operator.username,
-            client_ip=client_ip,
-            request_params=payload.model_dump(),
-        )
-        self.db.commit()
-        staging_file.unlink(missing_ok=True)
+                    for field, new_val in row_data.items():
+                        if new_val is None:
+                            continue
+                        old_val = getattr(target, field)
+                        if old_val != new_val:
+                            setattr(target, field, new_val)
+                            if field in TRACKED_DEVICE_FIELDS:
+                                changed_fields.append(field)
+                                before_diff[field] = before_snapshot[field]
+                                after_diff[field] = _to_json_safe(new_val)
 
-        return ImportConfirmResponse(
-            task_no=task.task_no,
-            status=task.status,
-            import_mode=strategy,
-            total_rows=task.total_rows,
-            created_rows=created_rows,
-            updated_rows=updated_rows,
-            skipped_rows=skipped_rows,
-            failed_rows=failed_rows,
-            has_error_report=bool(final_errors),
-            errors=final_errors,
-        )
+                    if changed_fields:
+                        target.version += 1
+                        self.device_repo.add_change_log(
+                            AssetChangeLog(
+                                device_id=target.id,
+                                device_hostname=target.hostname,
+                                device_ip=target.management_ip,
+                                change_type="IMPORT",
+                                changed_fields=changed_fields,
+                                before_data=before_diff,
+                                after_data=after_diff,
+                                change_reason=f"{reason} (覆盖更新)",
+                                operator_id=operator.id,
+                                operator_name=operator.real_name,
+                            )
+                        )
+                    updated_rows += 1
+
+            task.status = "completed"
+            task.success_rows = created_rows + updated_rows
+            task.failed_rows = failed_rows
+            task.error_details = [e.model_dump() for e in final_errors] if final_errors else None
+            task.staging_data = None
+            task.finished_at = datetime.now(timezone.utc)
+
+            self.audit.record(
+                module="Excel导入",
+                action=(
+                    f"完成设备批量导入: {task.task_no} "
+                    f"(新增 {created_rows} / 更新 {updated_rows} / 跳过 {skipped_rows} / 失败 {failed_rows})"
+                ),
+                http_method="POST",
+                request_path="/api/v1/import-export/confirm",
+                user_id=operator.id,
+                username=operator.username,
+                client_ip=client_ip,
+                request_params=payload.model_dump(),
+            )
+            self.db.commit()
+
+            return ImportConfirmResponse(
+                task_no=task.task_no,
+                status=task.status,
+                import_mode=strategy,
+                total_rows=task.total_rows,
+                created_rows=created_rows,
+                updated_rows=updated_rows,
+                skipped_rows=skipped_rows,
+                failed_rows=failed_rows,
+                has_error_report=bool(final_errors),
+                errors=final_errors,
+            )
+        except IntegrityError as exc:
+            self.db.rollback()
+            failed_task = self.task_repo.get_by_task_no(payload.task_no)
+            if failed_task:
+                failed_task.status = "failed"
+                failed_task.staging_data = None
+                failed_task.finished_at = datetime.now(timezone.utc)
+                self.db.commit()
+            raise ConflictException("批量导入过程中发生并发唯一性冲突，请重新预检后提交") from exc
+        except Exception:
+            self.db.rollback()
+            failed_task = self.task_repo.get_by_task_no(payload.task_no)
+            if failed_task and failed_task.status == "processing":
+                failed_task.status = "failed"
+                failed_task.staging_data = None
+                failed_task.finished_at = datetime.now(timezone.utc)
+                self.db.commit()
+            raise
 
     def list_tasks(
         self,
         *,
+        operator: User,
         status: str | None = None,
         operator_name: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[ImportTask], int]:
+        self.cleanup_expired_tasks()
+        scoped_operator_id = None if self._can_manage_all_tasks(operator) else operator.id
         return self.task_repo.list_tasks(
             status=status,
+            operator_id=scoped_operator_id,
             operator_name=operator_name,
             page=page,
             page_size=page_size,
         )
 
-    def get_task(self, task_no: str) -> ImportTask:
+    def get_task(self, task_no: str, operator: User) -> ImportTask:
         task = self.task_repo.get_by_task_no(task_no)
         if not task:
             raise NotFoundException(f"导入任务不存在: {task_no}")
+        self._assert_task_access(task, operator)
         return task
 
-    def generate_error_report(self, task_no: str) -> bytes:
-        task = self.get_task(task_no)
+    def generate_error_report(self, task_no: str, operator: User) -> bytes:
+        task = self.get_task(task_no, operator=operator)
         if not task.error_details:
             raise AppException("该导入任务没有错误明细可下载", code=40051)
         return build_error_report_bytes(task.error_details)
@@ -719,12 +846,13 @@ class ExcelService:
         operator: User,
         client_ip: str | None = None,
     ):
+        """使用 COUNT 聚合记录审计，并通过主键游标分批流式读取设备，避免全表加载至内存"""
         stmt = self.device_repo.build_filter_stmt(**filters.model_dump())
-        devices = list(self.db.scalars(stmt.order_by(NetworkDevice.id.desc())).all())
+        total_count = self.device_repo.count_by_stmt(stmt)
 
         self.audit.record(
             module="Excel导出",
-            action=f"导出网络设备资产清单 (共 {len(devices)} 台)",
+            action=f"导出网络设备资产清单 (共 {total_count} 台)",
             http_method="POST",
             request_path="/api/v1/import-export/export",
             user_id=operator.id,
@@ -733,4 +861,8 @@ class ExcelService:
             request_params=filters.model_dump(mode="json", exclude_none=True),
         )
         self.db.commit()
-        return stream_devices_excel(devices)
+
+        device_cursor = self.device_repo.iter_devices_by_cursor(
+            stmt, batch_size=settings.EXCEL_EXPORT_BATCH_SIZE
+        )
+        return stream_devices_excel(device_cursor)

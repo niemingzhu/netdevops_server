@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import asc, desc, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.exception_handlers import AppException
 from app.models.audit import AssetChangeLog
+from app.models.credential import DeviceCredential
 from app.models.device import NetworkDevice
-from app.models.organization import Department, Site
+from app.models.organization import Department, Dictionary, Site
 
 # 严格排序字段白名单，杜绝直接拼接用户输入到 SQL
 ALLOWED_SORT_FIELDS: dict[str, Any] = {
@@ -88,6 +90,68 @@ class DeviceRepository:
 
     def get_department_by_id(self, department_id: int) -> Department | None:
         return self.db.scalar(select(Department).where(Department.id == department_id))
+
+    def get_credential_by_id(self, credential_id: int) -> DeviceCredential | None:
+        return self.db.scalar(select(DeviceCredential).where(DeviceCredential.id == credential_id))
+
+    def get_active_dict_codes(self, dict_type: str) -> set[str]:
+        rows = self.db.scalars(
+            select(Dictionary.dict_code).where(
+                Dictionary.dict_type == dict_type,
+                Dictionary.is_active.is_(True),
+            )
+        ).all()
+        return set(rows)
+
+    def atomic_update_with_version(
+        self,
+        device_id: int,
+        expected_version: int,
+        values: dict[str, Any],
+    ) -> int:
+        """数据库级原子乐观锁更新：WHERE id=:id AND is_deleted=false AND version=:expected_version"""
+        update_values = dict(values)
+        update_values["version"] = NetworkDevice.version + 1
+        update_values["updated_at"] = datetime.now(timezone.utc)
+        stmt = (
+            update(NetworkDevice)
+            .where(
+                NetworkDevice.id == device_id,
+                NetworkDevice.is_deleted.is_(False),
+                NetworkDevice.version == expected_version,
+            )
+            .values(**update_values)
+        )
+        result = self.db.execute(stmt)
+        return int(result.rowcount or 0)
+
+    def count_by_stmt(self, base_stmt: Any) -> int:
+        return int(self.db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0)
+
+    def iter_devices_by_cursor(
+        self, base_stmt: Any, batch_size: int = 500
+    ) -> Iterator[NetworkDevice]:
+        """基于主键 ID 倒序游标分批读取设备，避免一次性将全表对象加载至内存"""
+        last_id: int | None = None
+        while True:
+            page_stmt = base_stmt
+            if last_id is not None:
+                page_stmt = page_stmt.where(NetworkDevice.id < last_id)
+            batch = list(
+                self.db.scalars(
+                    page_stmt.order_by(NetworkDevice.id.desc()).limit(batch_size)
+                ).all()
+            )
+            if not batch:
+                break
+            for device in batch:
+                yield device
+            last_id = batch[-1].id
+            # 释放已处理批次的 ORM 对象缓存，控制内存占用
+            for device in batch:
+                self.db.expunge(device)
+            if len(batch) < batch_size:
+                break
 
     def build_filter_stmt(
         self,
