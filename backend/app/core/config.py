@@ -107,13 +107,22 @@ class Settings(BaseSettings):
     )
     COLLECTION_DEFAULT_CONCURRENCY: int = Field(default=10, ge=1, le=100)
     COLLECTION_MAX_CONCURRENCY: int = Field(default=50, ge=1, le=200)
+    COLLECTION_GLOBAL_MAX_INFLIGHT: int = Field(default=50, ge=1, le=200)
+    COLLECTION_CHUNK_SIZE: int = Field(default=10, ge=1, le=50)
     COLLECTION_MAX_BATCH_DEVICES: int = Field(default=500, ge=1, le=5000)
     COLLECTION_CONNECT_TIMEOUT: int = Field(default=10, ge=2, le=60)
     COLLECTION_READ_TIMEOUT: int = Field(default=20, ge=5, le=120)
     COLLECTION_DEVICE_TIMEOUT: int = Field(default=60, ge=10, le=300)
     COLLECTION_TASK_SOFT_TIME_LIMIT: int = Field(default=300, ge=30, le=3600)
     COLLECTION_TASK_TIME_LIMIT: int = Field(default=360, ge=60, le=3900)
-    COLLECTION_DEVICE_LOCK_TTL: int = Field(default=180, ge=30, le=900)
+    COLLECTION_DEVICE_LOCK_TTL: int = Field(default=90, ge=15, le=600)
+    COLLECTION_LOCK_RENEW_INTERVAL: int = Field(default=25, ge=5, le=180)
+    COLLECTION_LOCK_MAX_HOLD_SECONDS: int = Field(default=900, ge=60, le=3600)
+    COLLECTION_ITEM_LEASE_SECONDS: int = Field(default=120, ge=30, le=600)
+    COLLECTION_ALLOW_MEMORY_LOCK: bool = Field(
+        default=False,
+        description="仅允许在开发/单元测试环境显式启用进程内设备锁；生产环境强制禁止",
+    )
     COLLECTION_DEFAULT_RETRIES: int = Field(default=1, ge=0, le=5)
     COLLECTION_METRIC_RETENTION_DAYS: int = Field(default=90, ge=7, le=730)
     COLLECTION_ALLOW_OVERWRITE_MANUAL_ASSET: bool = Field(
@@ -157,6 +166,8 @@ class Settings(BaseSettings):
                 raise ValueError("生产环境必须配置 REDIS_URL，禁止静默回退到单进程内存存储")
             if self.SEED_DEMO_DATA:
                 raise ValueError("生产环境禁止开启 SEED_DEMO_DATA 演示数据开关")
+            if self.COLLECTION_ALLOW_MEMORY_LOCK:
+                raise ValueError("生产环境禁止开启 COLLECTION_ALLOW_MEMORY_LOCK，必须使用 Redis 分布式锁")
         return self
 
 

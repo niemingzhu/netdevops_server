@@ -52,12 +52,14 @@ class CollectionJobResponse(BaseModel):
     running_count: int
     success_count: int
     failed_count: int
+    timeout_count: int = 0
     progress: float
     schedule_id: int | None = None
     created_by: int | None = None
     created_by_name: str
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
     error_message: str | None = None
     created_at: datetime
 
@@ -74,10 +76,19 @@ class CollectionJobItemResponse(BaseModel):
     status: str
     cpu_usage: float | None = None
     memory_usage: float | None = None
+    cpu_metric_status: str | None = None
+    memory_metric_status: str | None = None
+    metric_scope: str | None = None
     online_status: str | None = None
     duration_ms: int
     error_type: str | None = None
     error_message: str | None = None
+    started_at: datetime | None = None
+    heartbeat_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    attempt_count: int = 0
+    max_attempts: int = 2
+    worker_id: str | None = None
     collected_at: datetime | None = None
 
 
@@ -88,6 +99,9 @@ class DeviceMetricPoint(BaseModel):
     device_id: int
     cpu_usage: float | None = None
     memory_usage: float | None = None
+    cpu_metric_status: str | None = None
+    memory_metric_status: str | None = None
+    metric_scope: str | None = None
     online_status: str
     collected_at: datetime
     collection_method: str

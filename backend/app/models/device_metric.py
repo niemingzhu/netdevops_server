@@ -16,14 +16,21 @@ class DeviceMetric(Base):
         CheckConstraint("cpu_usage IS NULL OR (cpu_usage >= 0 AND cpu_usage <= 100)", name="metric_cpu_range"),
         CheckConstraint("memory_usage IS NULL OR (memory_usage >= 0 AND memory_usage <= 100)", name="metric_mem_range"),
         Index("ix_device_metrics_device_collected", "device_id", "collected_at"),
+        Index("uq_device_metrics_job_item_id", "job_item_id", unique=True),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     device_id: Mapped[int] = mapped_column(
         BigIntPK, ForeignKey("network_devices.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    job_item_id: Mapped[int | None] = mapped_column(
+        BigIntPK, ForeignKey("device_collection_job_items.id", ondelete="SET NULL"), nullable=True
+    )
     cpu_usage: Mapped[float | None] = mapped_column(Float, nullable=True)
     memory_usage: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cpu_metric_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    memory_metric_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    metric_scope: Mapped[str | None] = mapped_column(String(64), nullable=True)
     online_status: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     collection_method: Mapped[str] = mapped_column(String(32), nullable=False, default="auto")
